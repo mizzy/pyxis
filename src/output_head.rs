@@ -19,6 +19,7 @@ impl OutputHead {
     }
 
     pub fn logits(&self, hidden_state: &[f32]) -> Vec<f32> {
+        assert_eq!(hidden_state.len(), self.hidden_dim);
         matmul(hidden_state, &self.weight, self.vocab_size, self.hidden_dim)
     }
 
@@ -67,6 +68,14 @@ mod tests {
         let logits = output_head.logits(&[1.0, 2.0, 3.0]);
 
         assert_eq!(logits.len(), 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn logits_panics_on_multi_row_hidden_state() {
+        let output_head = OutputHead::new(vec![0.0; 12].into(), 4, 3);
+
+        output_head.logits(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]

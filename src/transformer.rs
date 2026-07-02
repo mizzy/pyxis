@@ -46,18 +46,9 @@ impl TransformerBlock {
             self.post_attn_norm.forward(position);
         }
 
-        for (position_idx, position) in x.chunks_exact_mut(hidden_dim).enumerate() {
-            let ffn_output = self.ffn.forward(position);
-            assert_eq!(ffn_output.len(), hidden_dim);
-            let start = position_idx * hidden_dim;
-
-            for ((value, residual), ffn) in position
-                .iter_mut()
-                .zip(&residual[start..start + hidden_dim])
-                .zip(ffn_output)
-            {
-                *value = residual + ffn;
-            }
+        let ffn_output = self.ffn.forward(x);
+        for ((value, residual), ffn) in x.iter_mut().zip(residual).zip(ffn_output) {
+            *value = residual + ffn;
         }
     }
 }

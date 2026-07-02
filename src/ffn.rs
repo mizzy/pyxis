@@ -31,7 +31,7 @@ impl Ffn {
     }
 
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
-        assert_eq!(x.len(), self.hidden_dim);
+        assert_eq!(x.len() % self.hidden_dim, 0);
 
         let mut gate = matmul(x, &self.gate_proj, self.intermediate_size, self.hidden_dim);
         let up = matmul(x, &self.up_proj, self.intermediate_size, self.hidden_dim);
@@ -100,6 +100,23 @@ mod tests {
         let output = ffn.forward(&[1.0, 2.0]);
 
         assert_vec_close(&output, &[1.4621172, 0.7633953]);
+    }
+
+    #[test]
+    fn forward_batched_matches_per_row() {
+        let ffn = Ffn::new(
+            vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0].into(),
+            vec![2.0, 0.0, 0.0, -1.0, 0.5, 0.5].into(),
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0].into(),
+            2,
+            3,
+        );
+        let input = vec![1.0, 2.0, -0.5, 3.0];
+        let expected = [ffn.forward(&input[..2]), ffn.forward(&input[2..])].concat();
+
+        let output = ffn.forward(&input);
+
+        assert_vec_close(&output, &expected);
     }
 
     #[test]

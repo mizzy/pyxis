@@ -67,16 +67,13 @@ impl Attention {
         assert_eq!(x.len(), seq_len * hidden_dim);
         assert_eq!(cache.len(), start_pos);
 
-        let mut queries = vec![0.0; seq_len * q_dim];
-        let mut new_keys = vec![0.0; seq_len * kv_dim];
-        let mut new_values = vec![0.0; seq_len * kv_dim];
+        let mut queries = matmul(x, &self.wq, q_dim, hidden_dim);
+        let mut new_keys = matmul(x, &self.wk, kv_dim, hidden_dim);
+        let new_values = matmul(x, &self.wv, kv_dim, hidden_dim);
 
         for pos in 0..seq_len {
-            let input = &x[pos * hidden_dim..(pos + 1) * hidden_dim];
-
-            let mut query = matmul(input, &self.wq, q_dim, hidden_dim);
-            let mut key = matmul(input, &self.wk, kv_dim, hidden_dim);
-            let value = matmul(input, &self.wv, kv_dim, hidden_dim);
+            let query = &mut queries[pos * q_dim..(pos + 1) * q_dim];
+            let key = &mut new_keys[pos * kv_dim..(pos + 1) * kv_dim];
 
             if let Some(ref norm) = self.q_norm {
                 for head in query.chunks_exact_mut(self.head_dim) {
@@ -89,23 +86,19 @@ impl Attention {
                 }
             }
 
-            apply_rope(&mut query, self.head_dim, start_pos + pos, self.rope_theta);
-            apply_rope(&mut key, self.head_dim, start_pos + pos, self.rope_theta);
-
-            queries[pos * q_dim..(pos + 1) * q_dim].copy_from_slice(&query);
-            new_keys[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&key);
-            new_values[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&value);
+            apply_rope(query, self.head_dim, start_pos + pos, self.rope_theta);
+            apply_rope(key, self.head_dim, start_pos + pos, self.rope_theta);
         }
 
         cache.append(&new_keys, &new_values, seq_len);
         let cached_len = cache.len();
         let keys = cache.keys();
         let values = cache.values();
-        let mut output = vec![0.0; seq_len * hidden_dim];
+        let mut head_outputs = vec![0.0; seq_len * q_dim];
         let scale = (self.head_dim as f32).sqrt();
 
         for pos in 0..seq_len {
-            let mut attention_output = vec![0.0; q_dim];
+            let head_outputs_row = &mut head_outputs[pos * q_dim..(pos + 1) * q_dim];
 
             for q_head in 0..self.num_q_heads {
                 let kv_head = q_head * self.num_kv_heads / self.num_q_heads;
@@ -128,16 +121,13 @@ impl Attention {
                     let v_start = key_pos * kv_dim + kv_head * self.head_dim;
 
                     for dim in 0..self.head_dim {
-                        attention_output[out_start + dim] += score * values[v_start + dim];
+                        head_outputs_row[out_start + dim] += score * values[v_start + dim];
                     }
                 }
             }
-
-            let projected = matmul(&attention_output, &self.wo, hidden_dim, q_dim);
-            output[pos * hidden_dim..(pos + 1) * hidden_dim].copy_from_slice(&projected);
         }
 
-        output
+        matmul(&head_outputs, &self.wo, hidden_dim, q_dim)
     }
 }
 
