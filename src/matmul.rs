@@ -57,7 +57,9 @@ pub fn matmul(
     out_features: usize,
     in_features: usize,
 ) -> Vec<f32> {
-    assert_eq!(input.len(), in_features);
+    assert!(in_features > 0);
+    assert_eq!(input.len() % in_features, 0);
+    let num_rows = input.len() / in_features;
     assert_eq!(weight.len(), out_features * in_features);
     if let Weights::Int8 {
         block_size,
@@ -87,29 +89,47 @@ pub fn matmul(
         return result;
     }
 
-    (0..out_features)
+    (0..num_rows * out_features)
         .into_par_iter()
-        .map(|out_idx| {
+        .map(|output_idx| {
+            let input_row = output_idx / out_features;
+            let out_idx = output_idx % out_features;
+            let input_start = input_row * in_features;
+            let input_slice = &input[input_start..input_start + in_features];
             let row_start = out_idx * in_features;
             match weight {
                 Weights::F32(values) => {
-                    dot_product(input, &values[row_start..row_start + in_features])
+                    dot_product(input_slice, &values[row_start..row_start + in_features])
                 }
                 Weights::Bf16(values) => {
-                    dot_product_bf16(input, &values[row_start..row_start + in_features])
+                    dot_product_bf16(input_slice, &values[row_start..row_start + in_features])
                 }
                 Weights::Int8 {
                     data,
                     scales,
                     block_size,
                     ..
-                } => dot_product_int8(input, data, scales, *block_size, row_start, in_features),
+                } => dot_product_int8(
+                    input_slice,
+                    data,
+                    scales,
+                    *block_size,
+                    row_start,
+                    in_features,
+                ),
                 Weights::Int4 {
                     data,
                     scales,
                     block_size,
                     ..
-                } => dot_product_int4(input, data, scales, *block_size, row_start, in_features),
+                } => dot_product_int4(
+                    input_slice,
+                    data,
+                    scales,
+                    *block_size,
+                    row_start,
+                    in_features,
+                ),
                 #[cfg(target_os = "macos")]
                 Weights::MetalF32 { .. }
                 | Weights::MetalBf16 { .. }
@@ -357,6 +377,18 @@ mod tests {
         }
     }
 
+    fn per_row_matmul(
+        input: &[f32],
+        weight: &Weights,
+        out_features: usize,
+        in_features: usize,
+    ) -> Vec<f32> {
+        input
+            .chunks_exact(in_features)
+            .flat_map(|row| matmul(row, weight, out_features, in_features))
+            .collect()
+    }
+
     #[test]
     fn matmul_identity_matrix() {
         let input = vec![1.0, 2.0, 3.0];
@@ -375,6 +407,57 @@ mod tests {
         let output = matmul(&input, &weight, 2, 3);
 
         assert_vec_close(&output, &[1.0, 2.0]);
+    }
+
+    #[test]
+    fn matmul_batched_f32_matches_per_row() {
+        let input = vec![1.0, 2.0, 3.0, -1.0, 0.5, 4.0, 2.5, -3.0, 1.0];
+        let weight = Weights::F32(vec![1.0, 0.0, -1.0, 0.5, 2.0, 0.25]);
+
+        let output = matmul(&input, &weight, 2, 3);
+        let expected = per_row_matmul(&input, &weight, 2, 3);
+
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn matmul_batched_bf16_matches_per_row() {
+        let input = vec![1.0, 2.0, 3.0, -1.0, 0.5, 4.0, 2.5, -3.0, 1.0];
+        let weight_f32 = [1.5_f32, -0.5, 2.0, 0.25, 3.0, -1.0];
+        let weight_bf16 = weight_f32
+            .iter()
+            .map(|value| (value.to_bits() >> 16) as u16)
+            .collect();
+        let weight = Weights::Bf16(weight_bf16);
+
+        let output = matmul(&input, &weight, 2, 3);
+        let expected = per_row_matmul(&input, &weight, 2, 3);
+
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn matmul_batched_int8_matches_per_row() {
+        let input = vec![1.0, 2.0, 3.0, -1.0, 0.5, 4.0, 2.5, -3.0, 1.0];
+        let weight_f32 = vec![1.5, -0.5, 2.0, 0.25, 3.0, -1.0];
+        let weight = Weights::quantize_int8(&weight_f32, 3);
+
+        let output = matmul(&input, &weight, 2, 3);
+        let expected = per_row_matmul(&input, &weight, 2, 3);
+
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn matmul_batched_int4_matches_per_row() {
+        let input = vec![1.0, 2.0, 3.0, -1.0, 0.5, 4.0, 2.5, -3.0, 1.0];
+        let weight_f32 = vec![1.5, -0.5, 2.0, 0.25, 3.0, -1.0];
+        let weight = Weights::quantize_int4(&weight_f32, 4);
+
+        let output = matmul(&input, &weight, 2, 3);
+        let expected = per_row_matmul(&input, &weight, 2, 3);
+
+        assert_eq!(output, expected);
     }
 
     #[test]

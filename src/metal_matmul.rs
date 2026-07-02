@@ -46,8 +46,10 @@ kernel void matmul_f32(
 {{
     uint row = gid.y;
     if (row >= out_features) return;
+    uint input_row = gid.z;
 
     uint local_id = tid.x;
+    uint input_start = input_row * in_features;
     uint row_start = row * in_features;
     threadgroup float partial_sums[SIMD_GROUPS_PER_ROW];
 
@@ -59,7 +61,7 @@ kernel void matmul_f32(
 
         for (uint vec4_index = local_id; vec4_index < vec4_count; vec4_index += THREADS_PER_ROW) {{
             uint offset = vec4_index * 4;
-            float4 input_vec = load_float4(input + tile_base, offset);
+            float4 input_vec = load_float4(input + input_start + tile_base, offset);
             shared_input[offset] = input_vec.x;
             shared_input[offset + 1] = input_vec.y;
             shared_input[offset + 2] = input_vec.z;
@@ -67,7 +69,7 @@ kernel void matmul_f32(
         }}
 
         for (uint offset = vec4_count * 4 + local_id; offset < tile_len; offset += THREADS_PER_ROW) {{
-            shared_input[offset] = input[tile_base + offset];
+            shared_input[offset] = input[input_start + tile_base + offset];
         }}
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -104,7 +106,7 @@ kernel void matmul_f32(
         for (uint i = 0; i < SIMD_GROUPS_PER_ROW; i++) {{
             total += partial_sums[i];
         }}
-        output[row] = total;
+        output[input_row * out_features + row] = total;
     }}
 }}
 
@@ -122,8 +124,10 @@ kernel void matmul_bf16(
 {{
     uint row = gid.y;
     if (row >= out_features) return;
+    uint input_row = gid.z;
 
     uint local_id = tid.x;
+    uint input_start = input_row * in_features;
     uint row_start = row * in_features;
     threadgroup float partial_sums[SIMD_GROUPS_PER_ROW];
 
@@ -135,7 +139,7 @@ kernel void matmul_bf16(
 
         for (uint vec4_index = local_id; vec4_index < vec4_count; vec4_index += THREADS_PER_ROW) {{
             uint offset = vec4_index * 4;
-            float4 input_vec = load_float4(input + tile_base, offset);
+            float4 input_vec = load_float4(input + input_start + tile_base, offset);
             shared_input[offset] = input_vec.x;
             shared_input[offset + 1] = input_vec.y;
             shared_input[offset + 2] = input_vec.z;
@@ -143,7 +147,7 @@ kernel void matmul_bf16(
         }}
 
         for (uint offset = vec4_count * 4 + local_id; offset < tile_len; offset += THREADS_PER_ROW) {{
-            shared_input[offset] = input[tile_base + offset];
+            shared_input[offset] = input[input_start + tile_base + offset];
         }}
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -186,7 +190,7 @@ kernel void matmul_bf16(
         for (uint i = 0; i < SIMD_GROUPS_PER_ROW; i++) {{
             total += partial_sums[i];
         }}
-        output[row] = total;
+        output[input_row * out_features + row] = total;
     }}
 }}
 
@@ -205,8 +209,10 @@ kernel void matmul_q8(
 {{
     uint row = gid.y * SIMD_GROUPS_PER_ROW + simd_group;
     if (row >= out_features) return;
+    uint input_row = gid.z;
 
     uint blocks_per_row = in_features / block_size;
+    uint input_start = input_row * in_features;
     uint row_start = row * in_features;
     uint row_block_start = row * blocks_per_row;
 
@@ -216,12 +222,12 @@ kernel void matmul_q8(
         uint vec4_count = in_features / 4;
         for (uint v = simd_lane; v < vec4_count; v += SIMD_WIDTH) {{
             uint o = v * 4;
-            float4 in_vec = load_float4(input, o);
+            float4 in_vec = load_float4(input + input_start, o);
             char4 w = load_char4(weight, row_start + o);
             sum += dot(in_vec, float4(w));
         }}
         for (uint o = vec4_count * 4 + simd_lane; o < in_features; o += SIMD_WIDTH) {{
-            sum += input[o] * (float)(weight[row_start + o]);
+            sum += input[input_start + o] * (float)(weight[row_start + o]);
         }}
         sum *= scales[row_block_start];
     }} else {{
@@ -231,9 +237,9 @@ kernel void matmul_q8(
         for (uint ib = lane_block; ib < blocks_per_row; ib += blocks_per_iter) {{
             float scale = scales[row_block_start + ib];
             uint base = ib * block_size + lane_off;
-            float4 in0 = load_float4(input + base, 0);
+            float4 in0 = load_float4(input + input_start + base, 0);
             char4 w0 = load_char4(weight, row_start + base);
-            float4 in1 = load_float4(input + base, 4);
+            float4 in1 = load_float4(input + input_start + base, 4);
             char4 w1 = load_char4(weight, row_start + base + 4);
             sum += (dot(in0, float4(w0)) + dot(in1, float4(w1))) * scale;
         }}
@@ -242,7 +248,7 @@ kernel void matmul_q8(
     sum = simd_sum(sum);
 
     if (simd_lane == 0) {{
-        output[row] = sum;
+        output[input_row * out_features + row] = sum;
     }}
 }}
 "#,
@@ -312,7 +318,6 @@ impl MetalMatmul {
         out_features: usize,
         in_features: usize,
     ) -> Vec<f32> {
-        assert_eq!(input.len(), in_features);
         assert_eq!(weight.len(), out_features * in_features);
 
         if out_features == 0 {
@@ -429,13 +434,15 @@ impl MetalMatmul {
             out_features,
             in_features,
         } = shape;
-        assert_eq!(input.len(), in_features);
+        assert!(in_features > 0);
+        assert_eq!(input.len() % in_features, 0);
+        let num_rows = input.len() / in_features;
         assert_eq!(
             weight_buffer.length(),
             (out_features * in_features * weight_element_size) as u64
         );
 
-        if out_features == 0 {
+        if out_features == 0 || num_rows == 0 {
             return Vec::new();
         }
 
@@ -450,7 +457,7 @@ impl MetalMatmul {
             MTLResourceOptions::StorageModeShared,
         );
         let output_buf = self.device.new_buffer(
-            (out_features * mem::size_of::<f32>()) as u64,
+            (num_rows * out_features * mem::size_of::<f32>()) as u64,
             MTLResourceOptions::StorageModeShared,
         );
 
@@ -495,7 +502,7 @@ impl MetalMatmul {
             "Metal device does not support {THREADS_PER_ROW} threads per threadgroup"
         );
         let grid_y = (out_features as u64).div_ceil(rows_per_threadgroup);
-        let grid_size = MTLSize::new(THREADS_PER_ROW, grid_y, 1);
+        let grid_size = MTLSize::new(THREADS_PER_ROW, grid_y, num_rows as u64);
         let threadgroup_size = MTLSize::new(THREADS_PER_ROW, 1, 1);
         encoder.dispatch_threads(grid_size, threadgroup_size);
         encoder.end_encoding();
@@ -504,6 +511,6 @@ impl MetalMatmul {
         command_buffer.wait_until_completed();
 
         let ptr = output_buf.contents() as *const f32;
-        unsafe { std::slice::from_raw_parts(ptr, out_features) }.to_vec()
+        unsafe { std::slice::from_raw_parts(ptr, num_rows * out_features) }.to_vec()
     }
 }
