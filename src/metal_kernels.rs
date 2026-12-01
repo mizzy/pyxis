@@ -1,6 +1,6 @@
 //! Decode building blocks. Encoding never submits or waits; callers use a serial
 //! compute encoder with tracked resources and retain the command buffer's references.
-//! CPU access to shared buffers must wait for completion. The model path does not use these yet.
+//! CPU access to shared buffers must wait for completion.
 //! Outputs must not alias inputs except for the explicitly in-place operations.
 
 use crate::attention::rope_cos_sin;
@@ -25,16 +25,17 @@ static inline float norm_factor(device const float* row, uint width, float eps) 
 }
 
 kernel void rmsnorm(
-    device float* values [[buffer(0)]],
+    device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
     constant uint& width [[buffer(2)]],
     constant float& eps [[buffer(3)]],
+    device float* output [[buffer(4)]],
     uint row [[thread_position_in_grid]])
 {
-    device float* x = values + row * width;
+    device const float* x = input + row * width;
     float factor = norm_factor(x, width, eps);
     for (uint i = 0; i < width; ++i) {
-        x[i] *= factor * weight[i];
+        output[row * width + i] = x[i] * (factor * weight[i]);
     }
 }
 
@@ -295,14 +296,31 @@ impl MetalKernels {
         width: usize,
         eps: f32,
     ) {
+        self.encode_rmsnorm_into(encoder, values, weight, values, num_rows, width, eps);
+    }
+
+    /// Normalize into scratch storage while preserving the residual input. May also run in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rmsnorm_into(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &BufferRef,
+        output: &BufferRef,
+        num_rows: usize,
+        width: usize,
+        eps: f32,
+    ) {
         assert!(width > 0);
-        check_buffer(values, num_rows.checked_mul(width).unwrap());
+        check_buffer(input, num_rows.checked_mul(width).unwrap());
+        check_buffer(output, num_rows.checked_mul(width).unwrap());
         check_buffer(weight, width);
         encoder.set_compute_pipeline_state(&self.rmsnorm);
-        encoder.set_buffer(0, Some(values), 0);
+        encoder.set_buffer(0, Some(input), 0);
         encoder.set_buffer(1, Some(weight), 0);
         set_u32(encoder, 2, width);
         set_f32(encoder, 3, eps);
+        encoder.set_buffer(4, Some(output), 0);
         dispatch(encoder, &self.rmsnorm, num_rows);
     }
 

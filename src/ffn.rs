@@ -30,6 +30,16 @@ impl Ffn {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn projection_weights(&self) -> [&Weights; 3] {
+        [&self.gate_proj, &self.up_proj, &self.down_proj]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn dimensions(&self) -> (usize, usize) {
+        (self.hidden_dim, self.intermediate_size)
+    }
+
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len() % self.hidden_dim, 0);
 

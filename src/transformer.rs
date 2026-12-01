@@ -25,6 +25,16 @@ impl TransformerBlock {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&RmsNorm, &Attention, &RmsNorm, &Ffn) {
+        (
+            &self.input_norm,
+            &self.attention,
+            &self.post_attn_norm,
+            &self.ffn,
+        )
+    }
+
     pub fn forward(&self, x: &mut [f32], seq_len: usize, start_pos: usize, cache: &mut LayerCache) {
         assert!(seq_len > 0);
         assert_eq!(x.len() % seq_len, 0);
@@ -66,6 +76,11 @@ impl Transformer {
             final_norm,
             hidden_dim,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&[TransformerBlock], &RmsNorm, usize) {
+        (&self.blocks, &self.final_norm, self.hidden_dim)
     }
 
     pub fn forward(&self, x: &mut [f32], seq_len: usize, start_pos: usize, kv_cache: &mut KvCache) {

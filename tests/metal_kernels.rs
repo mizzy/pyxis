@@ -462,10 +462,22 @@ fn attention_chain_matches_attention_forward() {
             .iter()
             .map(|x| x + 1.5)
             .collect();
-        let wq_gpu = metal.create_buffer(&wq);
-        let wk_gpu = metal.create_buffer(&wk);
-        let wv_gpu = metal.create_buffer(&wv);
-        let wo_gpu = metal.create_buffer(&wo);
+        let wq_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wq),
+            len: wq.len(),
+        };
+        let wk_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wk),
+            len: wk.len(),
+        };
+        let wv_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wv),
+            len: wv.len(),
+        };
+        let wo_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wo),
+            len: wo.len(),
+        };
         let q_weight = metal.create_buffer(&q_norm);
         let k_weight = metal.create_buffer(&k_norm);
         let attention = Attention::new(
@@ -566,6 +578,10 @@ fn encode_matmul_variants_are_bit_identical_to_synchronous() {
         let output = metal.create_scratch_buffer(rows * out_features + 7);
         let w = metal.create_buffer(&weights);
         let expected = metal.matmul_with_buffer(&input, &w, out_features, in_features);
+        let w = Weights::MetalF32 {
+            buffer: w,
+            len: weights.len(),
+        };
         submit(&metal, |encoder| {
             metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
         });
@@ -580,8 +596,12 @@ fn encode_matmul_variants_are_bit_identical_to_synchronous() {
             .collect();
         let w = metal.create_buffer_raw(bf16.as_ptr().cast(), mem::size_of_val(bf16.as_slice()));
         let expected = metal.matmul_bf16_with_buffer(&input, &w, out_features, in_features);
+        let w = Weights::MetalBf16 {
+            buffer: w,
+            len: bf16.len(),
+        };
         submit(&metal, |encoder| {
-            metal.encode_matmul_bf16(encoder, &x, &w, &output, rows, out_features, in_features)
+            metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
         });
         assert_bits(
             &format!("encode bf16 in={in_features}"),
@@ -602,18 +622,14 @@ fn encode_matmul_variants_are_bit_identical_to_synchronous() {
         let output = metal.create_scratch_buffer(rows * out_features);
         let expected =
             metal.matmul_q8_with_buffer(&input, &w, &scales, block_size, out_features, in_features);
+        let w = Weights::MetalInt8 {
+            data: w,
+            scales,
+            block_size,
+            len: weights.len(),
+        };
         submit(&metal, |encoder| {
-            metal.encode_matmul_q8(
-                encoder,
-                &x,
-                &w,
-                &scales,
-                &output,
-                block_size,
-                rows,
-                out_features,
-                in_features,
-            )
+            metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
         });
         assert_bits(
             &format!("encode q8 in={in_features} block={block_size}"),
@@ -701,6 +717,20 @@ fn one_encoder_chain_equals_step_by_step_synchronous() {
     let gate = metal.create_scratch_buffer(rows * intermediate);
     let up = metal.create_scratch_buffer(rows * intermediate);
     let output = metal.create_scratch_buffer(input.len());
+    let gate_weight = Weights::MetalF32 {
+        buffer: gate_weight,
+        len: gate_weights.len(),
+    };
+    let up_weight = Weights::MetalBf16 {
+        buffer: up_weight,
+        len: up_weights.len(),
+    };
+    let down_weight = Weights::MetalInt8 {
+        data: down_weight,
+        scales: down_scales,
+        block_size: *block_size,
+        len: down_weights.len(),
+    };
     submit(&metal, |encoder| {
         kernels.encode_rmsnorm(encoder, &norm, &norm_weight, rows, hidden_dim, EPS);
         metal.encode_matmul(
@@ -712,7 +742,7 @@ fn one_encoder_chain_equals_step_by_step_synchronous() {
             intermediate,
             hidden_dim,
         );
-        metal.encode_matmul_bf16(
+        metal.encode_matmul(
             encoder,
             &norm,
             &up_weight,
@@ -722,13 +752,11 @@ fn one_encoder_chain_equals_step_by_step_synchronous() {
             hidden_dim,
         );
         kernels.encode_silu_mul(encoder, &gate, &up, rows * intermediate);
-        metal.encode_matmul_q8(
+        metal.encode_matmul(
             encoder,
             &gate,
             &down_weight,
-            &down_scales,
             &output,
-            *block_size,
             rows,
             hidden_dim,
             intermediate,

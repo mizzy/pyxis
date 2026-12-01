@@ -54,6 +54,31 @@ impl Attention {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn projection_weights(&self) -> [&Weights; 4] {
+        [&self.wq, &self.wk, &self.wv, &self.wo]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn qk_norms(&self) -> [Option<&RmsNorm>; 2] {
+        [self.q_norm.as_ref(), self.k_norm.as_ref()]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn dimensions(&self) -> (usize, usize, usize, usize) {
+        (
+            self.hidden_dim,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rope_theta(&self) -> f32 {
+        self.rope_theta
+    }
+
     pub fn forward(
         &self,
         x: &[f32],

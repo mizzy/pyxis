@@ -8,6 +8,11 @@ impl RmsNorm {
         Self { weight, eps }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&[f32], f32) {
+        (&self.weight, self.eps)
+    }
+
     pub fn forward(&self, x: &mut [f32]) {
         assert_eq!(x.len(), self.weight.len());
 

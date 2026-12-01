@@ -1,3 +1,4 @@
+use crate::weights::Weights;
 use metal::*;
 use std::ffi::c_void;
 use std::mem;
@@ -431,81 +432,51 @@ impl MetalMatmul {
         &self,
         encoder: &ComputeCommandEncoderRef,
         input: &BufferRef,
-        weight: &BufferRef,
+        weight: &Weights,
         output: &BufferRef,
         num_rows: usize,
         out_features: usize,
         in_features: usize,
     ) {
+        assert_eq!(weight.len(), out_features * in_features);
+        let (pipeline, buffer, element_size, kind) = match weight {
+            Weights::MetalF32 { buffer, .. } => (
+                &self.pipeline_f32,
+                buffer,
+                mem::size_of::<f32>(),
+                KernelKind::Dense,
+            ),
+            Weights::MetalBf16 { buffer, .. } => (
+                &self.pipeline_bf16,
+                buffer,
+                mem::size_of::<u16>(),
+                KernelKind::Dense,
+            ),
+            Weights::MetalInt8 {
+                data,
+                scales,
+                block_size,
+                ..
+            } => (
+                &self.pipeline_q8,
+                data,
+                mem::size_of::<i8>(),
+                Self::q8_kind(scales, *block_size, out_features, in_features),
+            ),
+            _ => panic!("encode_matmul requires Metal weights"),
+        };
         self.encode_with_pipeline(
-            &self.pipeline_f32,
+            pipeline,
             encoder,
             input,
-            weight,
+            buffer,
             output,
             num_rows,
             MatmulShape {
                 out_features,
                 in_features,
             },
-            mem::size_of::<f32>(),
-            KernelKind::Dense,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_matmul_bf16(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        input: &BufferRef,
-        weight: &BufferRef,
-        output: &BufferRef,
-        num_rows: usize,
-        out_features: usize,
-        in_features: usize,
-    ) {
-        self.encode_with_pipeline(
-            &self.pipeline_bf16,
-            encoder,
-            input,
-            weight,
-            output,
-            num_rows,
-            MatmulShape {
-                out_features,
-                in_features,
-            },
-            mem::size_of::<u16>(),
-            KernelKind::Dense,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_matmul_q8(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        input: &BufferRef,
-        weight: &BufferRef,
-        scales: &BufferRef,
-        output: &BufferRef,
-        block_size: usize,
-        num_rows: usize,
-        out_features: usize,
-        in_features: usize,
-    ) {
-        let kind = Self::q8_kind(scales, block_size, out_features, in_features);
-        self.encode_with_pipeline(
-            &self.pipeline_q8,
-            encoder,
-            input,
-            weight,
-            output,
-            num_rows,
-            MatmulShape {
-                out_features,
-                in_features,
-            },
-            mem::size_of::<i8>(),
+            element_size,
             kind,
         );
     }

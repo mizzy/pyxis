@@ -6,6 +6,8 @@ pub mod gguf;
 pub mod kv_cache;
 pub mod matmul;
 #[cfg(target_os = "macos")]
+mod metal_forward;
+#[cfg(target_os = "macos")]
 pub mod metal_kernels;
 #[cfg(target_os = "macos")]
 pub mod metal_matmul;
