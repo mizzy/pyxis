@@ -243,6 +243,46 @@ impl Model {
         KvCache::new(self.num_layers, self.kv_dim)
     }
 
+    /// Generates token IDs using greedy decoding, excluding EOS.
+    pub fn greedy_token_ids(&self, prompt: &str, max_tokens: usize) -> Vec<u32> {
+        let mut token_ids = self.tokenizer.encode(prompt);
+        let mut generated_token_ids = Vec::new();
+
+        if token_ids.is_empty() || max_tokens == 0 {
+            return generated_token_ids;
+        }
+
+        let mut kv_cache = self.new_kv_cache();
+        let seq_len = token_ids.len();
+        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
+        for token_id in &token_ids {
+            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
+        }
+        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let last_start = (seq_len - 1) * self.hidden_dim;
+        let last_hidden = &x[last_start..last_start + self.hidden_dim];
+        let logits = self.output_head.logits(last_hidden);
+        let mut next_token_id = crate::output_head::argmax(&logits) as u32;
+
+        for _ in 0..max_tokens {
+            if next_token_id == self.eos_token_id {
+                break;
+            }
+
+            generated_token_ids.push(next_token_id);
+            token_ids.push(next_token_id);
+
+            let mut x = self.embedding.lookup(next_token_id as usize).to_vec();
+            let start_pos = token_ids.len() - 1;
+            self.transformer
+                .forward(&mut x, 1, start_pos, &mut kv_cache);
+            let logits = self.output_head.logits(&x);
+            next_token_id = crate::output_head::argmax(&logits) as u32;
+        }
+
+        generated_token_ids
+    }
+
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
         let mut token_ids = self.tokenizer.encode(prompt);
         let mut kv_cache = self.new_kv_cache();
