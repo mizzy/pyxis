@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{GGUF_PATH, LogitStats, NUM_TOKENS, PROMPTS, margin};
+use common::{GGUF_PATH, LogitStats, PROMPTS, margin, tolerance_tokens};
 use pyxis::model::Model;
 use std::path::Path;
 
@@ -35,11 +35,13 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
     let cpu = Model::load(path, None, false).expect("load CPU model");
     let metal = Model::load(path, None, true).expect("load Metal model");
 
+    let num_tokens = tolerance_tokens();
     let mut total = LogitStats::default();
+    let mut per_prompt = Vec::new();
     let mut divergences = Vec::new();
-    println!("{}", LogitStats::HEADER);
+    println!("{num_tokens} tokens per prompt\n{}", LogitStats::HEADER);
     for (name, prompt) in PROMPTS {
-        let (tokens, reference) = cpu.greedy_with_logits(prompt, NUM_TOKENS);
+        let (tokens, reference) = cpu.greedy_with_logits(prompt, num_tokens);
         let forced = metal.teacher_forced_logits(prompt, &tokens);
         let mut stats = LogitStats::default();
         for (r, a) in reference.iter().zip(&forced) {
@@ -47,20 +49,33 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
         }
         println!("{}", stats.row(name));
         total.merge(&stats);
+        per_prompt.push((*name, stats));
 
-        let (free, _) = metal.greedy_with_logits(prompt, NUM_TOKENS);
+        let (free, _) = metal.greedy_with_logits(prompt, num_tokens);
         eprintln!("reference ids {name}: {tokens:?}");
+        eprintln!("metal ids {name}: {free:?}");
         let first = tokens.iter().zip(&free).position(|(r, m)| r != m);
         divergences.push((*name, first, first.map(|i| margin(&reference[i]))));
     }
     println!("{}", total.row("all"));
 
-    println!("\n| prompt | first divergence in 32 | first divergence in 128 | reference margin there |");
-    println!("|---|---|---|---|");
+    println!("\n|Δlogit| distribution (histogram bin upper edges)\n{}", LogitStats::QUANTILE_HEADER);
+    for (name, stats) in &per_prompt {
+        println!("{}", stats.quantile_row(name));
+    }
+    println!("{}", total.quantile_row("all"));
+
+    println!("\n| prompt | first divergence in 32 | first divergence in 128 | first divergence in {num_tokens} | reference margin there |");
+    println!("|---|---|---|---|---|");
     for (name, first, margin) in &divergences {
         let within = |n: usize| first.filter(|&i| i < n).map_or("none".to_string(), |i| i.to_string());
         let margin = margin.map_or("-".to_string(), |m| format!("{m:.3e}"));
-        println!("| {name} | {} | {} | {margin} |", within(32), within(NUM_TOKENS));
+        println!(
+            "| {name} | {} | {} | {} | {margin} |",
+            within(32),
+            within(128),
+            within(num_tokens)
+        );
     }
     println!("\nD = {NOISE_ENVELOPE:e}, 2D = {:e}", 2.0 * NOISE_ENVELOPE);
 
@@ -79,3 +94,4 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
         }
     }
 }
+

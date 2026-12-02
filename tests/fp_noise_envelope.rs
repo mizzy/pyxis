@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{GGUF_PATH, LogitStats, NUM_TOKENS, PROMPTS, margin};
+use common::{GGUF_PATH, LogitStats, PROMPTS, margin, tolerance_tokens};
 use pyxis::model::Model;
 use std::path::Path;
 
@@ -26,9 +26,14 @@ fn measure_fp_noise_envelope() {
     let mut total = LogitStats::default();
     let mut margins = Vec::new();
     println!("{}", LogitStats::HEADER);
+    let num_tokens = tolerance_tokens();
+    let only = std::env::var("PYXIS_ENVELOPE_PROMPT").ok();
     for (name, prompt) in PROMPTS {
+        if only.as_deref().is_some_and(|only| only != *name) {
+            continue;
+        }
         pyxis::fp_noise::disable();
-        let (tokens, reference) = model.greedy_with_logits(prompt, NUM_TOKENS);
+        let (tokens, reference) = model.greedy_with_logits(prompt, num_tokens);
         margins.extend(reference.iter().map(|logits| margin(logits)));
         let mut stats = LogitStats::default();
         for seed in 1..=SEEDS {
@@ -40,14 +45,15 @@ fn measure_fp_noise_envelope() {
             }
         }
         println!("{}", stats.row(name));
+        println!("{}", stats.quantile_row(name));
         total.merge(&stats);
     }
     println!("{}", total.row("all"));
     let envelope = total.max_abs;
     let near_ties = margins.iter().filter(|&&m| m <= 2.0 * envelope).count();
     println!(
-        "fp-noise envelope D = max |Δlogit| = {envelope:e} ({SEEDS} seeds, {} prompts x {NUM_TOKENS} positions)",
-        PROMPTS.len()
+        "fp-noise envelope D = max |Δlogit| = {envelope:e} ({SEEDS} seeds, {} positions in all)",
+        margins.len()
     );
     println!(
         "reference positions with margin <= 2D (near-ties): {near_ties}/{}",

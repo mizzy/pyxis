@@ -3,8 +3,16 @@
 
 pub const GGUF_PATH: &str = "/Users/mizzy/models/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf";
 
-/// Tokens generated per prompt by the CPU reference.
+/// Tokens generated per prompt by the CPU reference. D was measured over these positions.
 pub const NUM_TOKENS: usize = 128;
+
+/// NUM_TOKENS, or PYXIS_TOLERANCE_TOKENS for longer report runs (e.g. 512).
+pub fn tolerance_tokens() -> usize {
+    std::env::var("PYXIS_TOLERANCE_TOKENS")
+        .ok()
+        .map(|value| value.parse().expect("PYXIS_TOLERANCE_TOKENS must be a count"))
+        .unwrap_or(NUM_TOKENS)
+}
 
 pub const PROMPTS: &[(&str, &str)] = &[
     (
@@ -137,7 +145,12 @@ impl LogitStats {
 
     /// Upper edge of the histogram bin holding the 99th percentile (≤ 1.1% above it).
     pub fn p99_abs(&self) -> f64 {
-        let target = (self.values as f64 * 0.99).ceil() as u64;
+        self.quantile_abs(0.99)
+    }
+
+    /// Upper edge of the histogram bin holding quantile q of |Δ| (≤ 1.1% above it).
+    pub fn quantile_abs(&self, q: f64) -> f64 {
+        let target = (self.values as f64 * q).ceil() as u64;
         let mut seen = 0;
         for (index, count) in self.histogram.iter().enumerate() {
             seen += count;
@@ -167,6 +180,20 @@ impl LogitStats {
             self.mean_kl(),
         )
     }
+
+    pub fn quantile_row(&self, label: &str) -> String {
+        format!(
+            "| {label} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.3e} |",
+            self.quantile_abs(0.5),
+            self.quantile_abs(0.9),
+            self.quantile_abs(0.99),
+            self.quantile_abs(0.999),
+            self.quantile_abs(0.99999),
+            self.max_abs,
+        )
+    }
+
+    pub const QUANTILE_HEADER: &'static str = "| prompt | p50 abs | p90 abs | p99 abs | p99.9 abs | p99.999 abs | max abs |\n|---|---|---|---|---|---|---|";
 
     pub const HEADER: &'static str = "| prompt | max abs | p99 abs | mean abs | top-1 | top-5 set | top-10 set | mean KL |\n|---|---|---|---|---|---|---|---|";
 }

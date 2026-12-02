@@ -86,22 +86,53 @@ fn assert_bits(name: &str, actual: &[f32], expected: &[f32]) {
     }
 }
 
-// These references preserve the private helpers and loops in attention.rs/ffn.rs.
-// The complete chains below also exercise the public Attention::forward and Ffn::forward.
-fn cpu_rope(values: &mut [f32], start_pos: usize, num_heads: usize) {
-    for (pos, row) in values.chunks_exact_mut(num_heads * HEAD_DIM).enumerate() {
-        for head in row.chunks_exact_mut(HEAD_DIM) {
-            for i in 0..HEAD_DIM / 2 {
-                let (cos, sin) = rope_cos_sin(start_pos + pos, i, HEAD_DIM, THETA);
-                let x0 = head[i];
-                let x1 = head[i + HEAD_DIM / 2];
-                head[i] = x0 * cos - x1 * sin;
-                head[i + HEAD_DIM / 2] = x1 * cos + x0 * sin;
-            }
-        }
-    }
+// T1 error bounds (plan-speed2.md section 4). u is the f32 unit roundoff and
+// gamma(n) = n*u / (1 - n*u) bounds the relative error of summing n non-negative f32 terms,
+// squares included, in any order. Kernels whose summation order differs from the CPU path are
+// checked against an f64 reference within such a bound instead of bit for bit.
+const UNIT_ROUNDOFF: f64 = f32::EPSILON as f64 / 2.0;
+
+fn gamma(n: usize) -> f64 {
+    let nu = n as f64 * UNIT_ROUNDOFF;
+    nu / (1.0 - nu)
 }
 
+/// Relative error bound of an f32 RMSNorm output x * (factor * w), first order:
+/// sum of squares gamma(n); mean, + eps: 2u; sqrt (correctly rounded, halves the relative
+/// error of its argument): u; reciprocal: u; factor * w: u; x * (...): u; plus one u of slack
+/// for second-order terms.
+fn rmsnorm_relative_bound(width: usize) -> f64 {
+    (gamma(width) + 2.0 * UNIT_ROUNDOFF) / 2.0 + 5.0 * UNIT_ROUNDOFF
+}
+
+fn rmsnorm_f64(row: &[f32], weight: &[f32], eps: f32) -> Vec<f64> {
+    let sum: f64 = row.iter().map(|&x| x as f64 * x as f64).sum();
+    let factor = 1.0 / (sum / row.len() as f64 + eps as f64).sqrt();
+    row.iter()
+        .zip(weight)
+        .map(|(&x, &w)| x as f64 * (factor * w as f64))
+        .collect()
+}
+
+fn assert_within_bound(name: &str, actual: &[f32], reference: &[f64], bound: &[f64]) {
+    assert_eq!(actual.len(), reference.len());
+    assert_eq!(actual.len(), bound.len());
+    let mut worst = 0.0_f64;
+    for (index, ((&a, &r), &b)) in actual.iter().zip(reference).zip(bound).enumerate() {
+        let error = (a as f64 - r).abs();
+        assert!(
+            error <= b,
+            "{name}: error {error:e} exceeds bound {b:e} at {index} (actual {a}, reference {r})"
+        );
+        if b > 0.0 {
+            worst = worst.max(error / b);
+        }
+    }
+    eprintln!("{name}: max error / bound = {worst:.3}");
+}
+
+// These references preserve the private helpers and loops in attention.rs/ffn.rs.
+// The complete chains below also exercise the public Attention::forward and Ffn::forward.
 fn cpu_softmax(scores: &mut [f32]) {
     let max = scores
         .iter()
@@ -155,7 +186,7 @@ fn cpu_weighted_v(scores: &[f32], values: &[f32], num_rows: usize, cached_len: u
 }
 
 #[test]
-fn rmsnorm_matches_cpu_per_row() {
+fn rmsnorm_within_f32_error_bound_per_row() {
     let Some((metal, kernels)) = context() else {
         return;
     };
@@ -167,26 +198,28 @@ fn rmsnorm_matches_cpu_per_row() {
             .iter()
             .map(|x| x + 1.5)
             .collect();
-        let norm = RmsNorm::new(weights.clone(), EPS);
-        let mut expected = input.clone();
-        for row in expected.chunks_exact_mut(width) {
-            norm.forward(row);
-        }
+        let reference: Vec<f64> = input
+            .chunks_exact(width)
+            .flat_map(|row| rmsnorm_f64(row, &weights, EPS))
+            .collect();
+        let relative = rmsnorm_relative_bound(width);
+        let bound: Vec<f64> = reference.iter().map(|r| r.abs() * relative).collect();
         let values = metal.create_buffer(&input);
         let weight = metal.create_buffer(&weights);
         submit(&metal, |encoder| {
             kernels.encode_rmsnorm(encoder, &values, &weight, 3, width, EPS)
         });
-        assert_bits(
+        assert_within_bound(
             &format!("rmsnorm width={width}"),
             &read(&values, input.len()),
-            &expected,
+            &reference,
+            &bound,
         );
     }
 }
 
 #[test]
-fn qk_norm_rope_matches_cpu_at_zero_and_nonzero_start() {
+fn qk_norm_rope_within_f32_error_bound_at_zero_and_nonzero_start() {
     let Some((metal, kernels)) = context() else {
         return;
     };
@@ -221,14 +254,44 @@ fn qk_norm_rope_matches_cpu_at_zero_and_nonzero_start() {
                     .iter()
                     .map(|x| x + 1.5)
                     .collect();
-                let norm = RmsNorm::new(weights.clone(), EPS);
-                let mut expected = input.clone();
-                if normalize {
-                    for head in expected.chunks_exact_mut(HEAD_DIM) {
-                        norm.forward(head);
+                // f64 reference with the same f32 cos/sin table. Each output is
+                // x0 * c - x1 * s (or x1 * c + x0 * s): inputs with relative error e
+                // (the RMSNorm bound, or 0), two products and one add give an error of at most
+                // (|x0 c| + |x1 s|) (e + 2u).
+                let normed: Vec<f64> = input
+                    .chunks_exact(HEAD_DIM)
+                    .flat_map(|head| {
+                        if normalize {
+                            rmsnorm_f64(head, &weights, EPS)
+                        } else {
+                            head.iter().map(|&x| x as f64).collect()
+                        }
+                    })
+                    .collect();
+                let input_error = if normalize {
+                    rmsnorm_relative_bound(HEAD_DIM)
+                } else {
+                    0.0
+                };
+                let half = HEAD_DIM / 2;
+                let mut reference = vec![0.0; normed.len()];
+                let mut bound = vec![0.0; normed.len()];
+                for (head_index, head) in normed.chunks_exact(HEAD_DIM).enumerate() {
+                    let pos = start_pos + head_index / num_heads;
+                    let base = head_index * HEAD_DIM;
+                    for i in 0..half {
+                        let (cos, sin) = rope_cos_sin(pos, i, HEAD_DIM, THETA);
+                        let (c, sn) = (cos as f64, sin as f64);
+                        let (x0, x1) = (head[i], head[i + half]);
+                        let magnitude = (x0 * c).abs() + (x1 * sn).abs();
+                        let magnitude_2 = (x1 * c).abs() + (x0 * sn).abs();
+                        reference[base + i] = x0 * c - x1 * sn;
+                        reference[base + i + half] = x1 * c + x0 * sn;
+                        bound[base + i] = magnitude * (input_error + 2.0 * UNIT_ROUNDOFF);
+                        bound[base + i + half] =
+                            magnitude_2 * (input_error + 2.0 * UNIT_ROUNDOFF);
                     }
                 }
-                cpu_rope(&mut expected, start_pos, num_heads);
                 let values = metal.create_buffer(&input);
                 let weight = metal.create_buffer(&weights);
                 submit(&metal, |encoder| {
@@ -243,10 +306,11 @@ fn qk_norm_rope_matches_cpu_at_zero_and_nonzero_start() {
                         EPS,
                     )
                 });
-                assert_bits(
+                assert_within_bound(
                     &format!("Q/K norm+RoPE heads={num_heads} start={start_pos} norm={normalize}"),
                     &read(&values, input.len()),
-                    &expected,
+                    &reference,
+                    &bound,
                 );
             }
         }

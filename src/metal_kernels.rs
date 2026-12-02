@@ -15,37 +15,50 @@ using namespace metal;
 // Match Rust's separate multiply/add operations, including in the reductions and RoPE.
 #pragma clang fp contract(off)
 
+// Sum of the threadgroup's per-thread partial sums: simd_sum within each SIMD group, then
+// simd_sum over the SIMD groups' totals. Every thread returns the same total.
+static inline float threadgroup_sum(
+    float value,
+    threadgroup float* partials,
+    uint simd_lane,
+    uint simd_group,
+    uint simd_groups)
+{
+    value = simd_sum(value);
+    if (simd_lane == 0) {
+        partials[simd_group] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum(simd_lane < simd_groups ? partials[simd_lane] : 0.0);
+    // Keep partials stable until every thread has read them.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
 kernel void rmsnorm(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
     constant uint& width [[buffer(2)]],
     constant float& eps [[buffer(3)]],
     device float* output [[buffer(4)]],
-    threadgroup float* squares [[threadgroup(0)]],
+    threadgroup float* partials [[threadgroup(0)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]],
-    uint3 group_size [[threads_per_threadgroup]])
+    uint3 group_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
 {
     uint row = group.x;
     device const float* x = input + row * width;
-    threadgroup float factor;
-    // Stage all squares before any in-place writes.
+    float sum = 0.0;
     for (uint i = lane; i < width; i += group_size.x) {
         float value = x[i];
-        squares[i] = value * value;
+        sum += value * value;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lane == 0) {
-        // Preserve the CPU's sequential left-fold sum and factor arithmetic.
-        float sum = -0.0;
-        for (uint i = 0; i < width; ++i) {
-            sum += squares[i];
-        }
-        float mean_square = sum / float(width);
-        factor = 1.0 / precise::sqrt(mean_square + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // All reads of x finish before the barriers inside, so in-place output is safe.
+    sum = threadgroup_sum(sum, partials, simd_lane, simd_group, simd_groups);
+    float factor = 1.0 / precise::sqrt(sum / float(width) + eps);
 
     for (uint i = lane; i < width; i += group_size.x) {
         output[row * width + i] = x[i] * (factor * weight[i]);
@@ -63,30 +76,21 @@ kernel void qk_rmsnorm_rope(
     constant uint& has_norm [[buffer(7)]],
     threadgroup float* scratch [[threadgroup(0)]],
     uint3 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_threadgroup]])
+    uint lane [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
 {
     uint head_index = group.x;
     device float* head = values + head_index * head_dim;
-    threadgroup float factor;
     float value = head[lane];
     if (has_norm != 0) {
-        scratch[lane] = value * value;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (lane == 0) {
-            // Preserve the CPU's sequential left-fold sum and factor arithmetic.
-            float sum = -0.0;
-            for (uint i = 0; i < head_dim; ++i) {
-                sum += scratch[i];
-            }
-            float mean_square = sum / float(head_dim);
-            factor = 1.0 / precise::sqrt(mean_square + eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = threadgroup_sum(value * value, scratch, simd_lane, simd_group, simd_groups);
+        float factor = 1.0 / precise::sqrt(sum / float(head_dim) + eps);
         value = value * (factor * weight[lane]);
     }
 
-    // Reuse the squares storage; stage every value before any RoPE writes.
+    // Stage every value before any RoPE writes.
     scratch[lane] = value;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -318,7 +322,7 @@ impl MetalKernels {
         })
     }
 
-    /// In-place RMSNorm of [num_rows, width], with one sequential reduction per row.
+    /// In-place RMSNorm of [num_rows, width]; each row is reduced with simd_sum by one threadgroup.
     pub fn encode_rmsnorm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -350,19 +354,14 @@ impl MetalKernels {
         if num_rows == 0 {
             return;
         }
-        let scratch_bytes = f32_bytes(width).div_ceil(16) * 16;
-        assert!(
-            scratch_bytes + self.rmsnorm.static_threadgroup_memory_length()
-                <= input.device().max_threadgroup_memory_length(),
-            "RMSNorm width exceeds device threadgroup memory limit"
-        );
         encoder.set_compute_pipeline_state(&self.rmsnorm);
         encoder.set_buffer(0, Some(input), 0);
         encoder.set_buffer(1, Some(weight), 0);
         set_u32(encoder, 2, width);
         set_f32(encoder, 3, eps);
         encoder.set_buffer(4, Some(output), 0);
-        encoder.set_threadgroup_memory_length(0, scratch_bytes);
+        // One partial sum per SIMD group; a threadgroup has at most 32 of them.
+        encoder.set_threadgroup_memory_length(0, f32_bytes(32));
         let max_threads = 256.min(self.rmsnorm.max_total_threads_per_threadgroup());
         let simd_width = self.rmsnorm.thread_execution_width();
         let threads = if max_threads < simd_width {
