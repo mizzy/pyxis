@@ -31,6 +31,8 @@ pub struct BenchmarkResult {
     pub decode_tokens: usize,
     pub decode_time_ms: f64,
     pub decode_tokens_per_sec: f64,
+    /// Part of decode_time_ms spent in the sampler (llama-bench has no sampler).
+    pub sampler_time_ms: f64,
 }
 
 impl BenchmarkResult {
@@ -48,6 +50,13 @@ impl BenchmarkResult {
         eprintln!(
             "Decode:      {} tokens in {:.0} ms ({:.2} tokens/s)",
             self.decode_tokens, self.decode_time_ms, self.decode_tokens_per_sec
+        );
+        let without_sampler_ms = self.decode_time_ms - self.sampler_time_ms;
+        eprintln!(
+            "Decode w/o sampler: {} tokens in {:.0} ms ({:.2} tokens/s)",
+            self.decode_tokens,
+            without_sampler_ms,
+            tokens_per_second(self.decode_tokens, without_sampler_ms)
         );
         eprintln!(
             "Total:       {:.0} ms",
@@ -434,6 +443,7 @@ impl Model {
                 decode_tokens: 0,
                 decode_time_ms: 0.0,
                 decode_tokens_per_sec: 0.0,
+                sampler_time_ms: 0.0,
             };
         }
 
@@ -457,10 +467,13 @@ impl Model {
 
         let mut decode_tokens = 0;
         let mut decode_time_ms = 0.0;
+        let mut sampler_time_ms = 0.0;
 
         if max_tokens > 0 {
             let decode_start = Instant::now();
+            let sampler_start = Instant::now();
             let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
+            sampler_time_ms += elapsed_ms(sampler_start);
 
             for _ in 0..max_tokens {
                 if next_token_id == self.eos_token_id {
@@ -472,7 +485,9 @@ impl Model {
 
                 let start_pos = token_ids.len() - 1;
                 let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+                let sampler_start = Instant::now();
                 next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
+                sampler_time_ms += elapsed_ms(sampler_start);
             }
 
             decode_time_ms = elapsed_ms(decode_start);
@@ -487,6 +502,7 @@ impl Model {
             decode_tokens,
             decode_time_ms,
             decode_tokens_per_sec: tokens_per_second(decode_tokens, decode_time_ms),
+            sampler_time_ms,
         }
     }
 }
@@ -754,6 +770,7 @@ mod tests {
             decode_tokens: 7,
             decode_time_ms: 30.0,
             decode_tokens_per_sec: 233.33,
+            sampler_time_ms: 5.0,
         };
 
         assert_eq!(result.load_time_ms, 10.0);
