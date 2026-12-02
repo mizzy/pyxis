@@ -20,7 +20,7 @@ impl KvCache {
         &mut self.layers[layer_idx]
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     pub(crate) fn layers(&self) -> &[LayerCache] {
         &self.layers
     }

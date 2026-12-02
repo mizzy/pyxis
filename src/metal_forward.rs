@@ -1,13 +1,13 @@
-//! Single-token decode in one serial compute encoder, with one submission and wait.
+//! Prefill and single-token decode on the GPU. Each call encodes every layer into one serial
+//! compute encoder and makes one submission and wait.
 //! Matrix weights remain owned by Transformer/OutputHead and are borrowed through accessors.
 
-use crate::kv_cache::KvCache;
 use crate::metal_kernels::{MetalKernels, MetalLayerCache, MetalRopeTable};
 use crate::metal_matmul::MetalMatmul;
 use crate::output_head::OutputHead;
 use crate::rmsnorm::RmsNorm;
 use crate::transformer::Transformer;
-use metal::{Buffer, BufferRef, MTLCommandBufferStatus};
+use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLCommandBufferStatus};
 use std::mem;
 
 struct MetalNorm {
@@ -49,8 +49,9 @@ pub(crate) struct MetalForward {
     rope_theta: f32,
 }
 
-/// Per-generation, fixed-capacity shared storage. Only the initialized KV prefix is read.
-pub(crate) struct MetalDecodeState {
+/// Shared activation storage for a fixed number of rows (token positions).
+struct Activations {
+    rows: usize,
     hidden: Buffer,
     residual: Buffer,
     normed: Buffer,
@@ -61,6 +62,13 @@ pub(crate) struct MetalDecodeState {
     gate: Buffer,
     up: Buffer,
     scores: Buffer,
+    /// Longest attended length the scores buffer has room for.
+    max_cached_len: usize,
+}
+
+/// Per-generation, fixed-capacity shared storage. Only the initialized KV prefix is read.
+pub(crate) struct MetalDecodeState {
+    activations: Activations,
     logits: Buffer,
     caches: Vec<MetalLayerCache>,
     rope: MetalRopeTable,
@@ -143,35 +151,13 @@ impl MetalForward {
         }))
     }
 
-    /// Prefill has completed on the existing path. Copy each layer's CPU KV prefix once,
-    /// directly into new shared buffers, before submitting any decode work.
-    pub(crate) fn new_state(
-        &self,
-        prefill: &KvCache,
-        prompt_len: usize,
-        capacity: usize,
-    ) -> MetalDecodeState {
-        assert!(capacity > 0, "Metal decode capacity must be positive");
-        assert!(
-            prompt_len <= capacity,
-            "Metal decode capacity exceeded: prompt length {prompt_len}, capacity {capacity}"
-        );
-        assert_eq!(prefill.layers().len(), self.layers.len());
-        let caches = prefill
-            .layers()
-            .iter()
-            .map(|layer| {
-                assert_eq!(layer.len(), prompt_len);
-                assert_eq!(layer.keys().len(), prompt_len * self.kv_dim);
-                assert_eq!(layer.values().len(), prompt_len * self.kv_dim);
-                let cache = MetalLayerCache::new(self.matmul.device(), capacity, self.kv_dim);
-                write_shared(cache.keys(), layer.keys());
-                write_shared(cache.values(), layer.values());
-                cache
-            })
-            .collect();
-        let scratch = |count| self.matmul.create_scratch_buffer(count);
-        MetalDecodeState {
+    fn activations(&self, rows: usize, max_cached_len: usize) -> Activations {
+        let scratch = |width: usize| {
+            self.matmul
+                .create_scratch_buffer(rows.checked_mul(width).unwrap())
+        };
+        Activations {
+            rows,
             hidden: scratch(self.hidden_dim),
             residual: scratch(self.hidden_dim),
             normed: scratch(self.hidden_dim),
@@ -181,9 +167,34 @@ impl MetalForward {
             attn_out: scratch(self.q_dim),
             gate: scratch(self.intermediate_size),
             up: scratch(self.intermediate_size),
-            scores: scratch(self.num_q_heads.checked_mul(capacity).unwrap()),
-            logits: scratch(self.vocab_size),
-            caches,
+            scores: scratch(self.num_q_heads.checked_mul(max_cached_len).unwrap()),
+            max_cached_len,
+        }
+    }
+
+    /// Runs the prompt on the GPU, filling a new decode state's K/V caches directly, and
+    /// returns the state with the logits for the token after the prompt. The state has room
+    /// for `capacity` positions in total, prompt included.
+    pub(crate) fn prefill(
+        &self,
+        transformer: &Transformer,
+        output_head: &OutputHead,
+        embeddings: &[f32],
+        capacity: usize,
+    ) -> (MetalDecodeState, Vec<f32>) {
+        assert!(!embeddings.is_empty());
+        assert_eq!(embeddings.len() % self.hidden_dim, 0);
+        let rows = embeddings.len() / self.hidden_dim;
+        assert!(
+            rows <= capacity,
+            "Metal decode capacity exceeded: prompt length {rows}, capacity {capacity}"
+        );
+        let mut state = MetalDecodeState {
+            activations: self.activations(1, capacity),
+            logits: self.matmul.create_scratch_buffer(self.vocab_size),
+            caches: (0..self.layers.len())
+                .map(|_| MetalLayerCache::new(self.matmul.device(), capacity, self.kv_dim))
+                .collect(),
             rope: MetalRopeTable::new(
                 self.matmul.device(),
                 capacity,
@@ -191,8 +202,32 @@ impl MetalForward {
                 self.rope_theta,
             ),
             capacity,
-            len: prompt_len,
-        }
+            len: 0,
+        };
+        let prompt = self.activations(rows, rows);
+        write_shared(&prompt.hidden, embeddings);
+        let last_row_bytes = mem::size_of_val(&embeddings[..self.hidden_dim]) as u64;
+
+        let logits = self.run(|commands| {
+            let encoder = commands.new_compute_command_encoder();
+            self.encode_layers(encoder, transformer, &prompt, &state, rows, 0);
+            encoder.end_encoding();
+            // Only the last position's hidden state feeds the output head.
+            let blit = commands.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &prompt.hidden,
+                (rows - 1) as u64 * last_row_bytes,
+                &state.activations.hidden,
+                0,
+                last_row_bytes,
+            );
+            blit.end_encoding();
+            let encoder = commands.new_compute_command_encoder();
+            self.encode_output_head(encoder, output_head, &state);
+            encoder.end_encoding();
+        }, &state);
+        state.len = rows;
+        (state, logits)
     }
 
     pub(crate) fn decode(
@@ -209,198 +244,201 @@ impl MetalForward {
             state.capacity
         );
         assert_eq!(embedding.len(), self.hidden_dim);
-        let start_pos = state.len;
-        let cached_len = start_pos + 1;
-        // The previous decode waited for completion; no GPU work can still access hidden.
-        write_shared(&state.hidden, embedding);
-
-        objc::rc::autoreleasepool(|| {
-            let commands = self.matmul.command_queue().new_command_buffer();
+        // The previous call waited for completion; no GPU work can still access hidden.
+        write_shared(&state.activations.hidden, embedding);
+        let logits = self.run(|commands| {
             // Default serial dispatch, tracked resources, and retained buffer references.
             let encoder = commands.new_compute_command_encoder();
-            let (blocks, _, _) = transformer.metal_parts();
-            for ((block, norms), cache) in blocks.iter().zip(&self.layers).zip(&state.caches) {
-                let (_, attention, _, ffn) = block.metal_parts();
-                let [wq, wk, wv, wo] = attention.projection_weights();
-                let [gate_proj, up_proj, down_proj] = ffn.projection_weights();
-                self.kernels.encode_rmsnorm_into(
-                    encoder,
-                    &state.hidden,
-                    &norms.input.weight,
-                    &state.normed,
-                    1,
-                    self.hidden_dim,
-                    norms.input.eps,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.normed,
-                    wq,
-                    &state.q,
-                    1,
-                    self.q_dim,
-                    self.hidden_dim,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.normed,
-                    wk,
-                    &state.k,
-                    1,
-                    self.kv_dim,
-                    self.hidden_dim,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.normed,
-                    wv,
-                    &state.v,
-                    1,
-                    self.kv_dim,
-                    self.hidden_dim,
-                );
-                self.kernels.encode_qk_rmsnorm_rope(
-                    encoder,
-                    &state.q,
-                    norms.q.as_ref().map(|norm| norm.weight.as_ref()),
-                    &state.rope,
-                    1,
-                    self.num_q_heads,
-                    start_pos,
-                    norms.q.as_ref().map_or(0.0, |norm| norm.eps),
-                );
-                self.kernels.encode_qk_rmsnorm_rope(
-                    encoder,
-                    &state.k,
-                    norms.k.as_ref().map(|norm| norm.weight.as_ref()),
-                    &state.rope,
-                    1,
-                    self.num_kv_heads,
-                    start_pos,
-                    norms.k.as_ref().map_or(0.0, |norm| norm.eps),
-                );
-                self.kernels
-                    .encode_kv_append(encoder, &state.k, &state.v, cache, start_pos, 1);
-                self.kernels.encode_attention_scores(
-                    encoder,
-                    &state.q,
-                    cache,
-                    &state.scores,
-                    1,
-                    start_pos,
-                    self.num_q_heads,
-                    self.head_dim,
-                );
-                self.kernels
-                    .encode_softmax(encoder, &state.scores, self.num_q_heads, cached_len);
-                self.kernels.encode_weighted_v(
-                    encoder,
-                    &state.scores,
-                    cache,
-                    &state.attn_out,
-                    1,
-                    cached_len,
-                    self.num_q_heads,
-                    self.head_dim,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.attn_out,
-                    wo,
-                    &state.residual,
-                    1,
-                    self.hidden_dim,
-                    self.q_dim,
-                );
-                self.kernels.encode_residual_add(
-                    encoder,
-                    &state.residual,
-                    &state.hidden,
-                    self.hidden_dim,
-                );
-                self.kernels.encode_rmsnorm_into(
-                    encoder,
-                    &state.residual,
-                    &norms.post_attn.weight,
-                    &state.normed,
-                    1,
-                    self.hidden_dim,
-                    norms.post_attn.eps,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.normed,
-                    gate_proj,
-                    &state.gate,
-                    1,
-                    self.intermediate_size,
-                    self.hidden_dim,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.normed,
-                    up_proj,
-                    &state.up,
-                    1,
-                    self.intermediate_size,
-                    self.hidden_dim,
-                );
-                self.kernels.encode_silu_mul(
-                    encoder,
-                    &state.gate,
-                    &state.up,
-                    self.intermediate_size,
-                );
-                self.matmul.encode_matmul(
-                    encoder,
-                    &state.gate,
-                    down_proj,
-                    &state.hidden,
-                    1,
-                    self.hidden_dim,
-                    self.intermediate_size,
-                );
-                self.kernels.encode_residual_add(
-                    encoder,
-                    &state.hidden,
-                    &state.residual,
-                    self.hidden_dim,
-                );
-            }
-            self.kernels.encode_rmsnorm(
-                encoder,
-                &state.hidden,
-                &self.final_norm.weight,
-                1,
-                self.hidden_dim,
-                self.final_norm.eps,
-            );
-            let (weight, _, _) = output_head.metal_parts();
-            self.matmul.encode_matmul(
-                encoder,
-                &state.hidden,
-                weight,
-                &state.logits,
-                1,
-                self.vocab_size,
-                self.hidden_dim,
-            );
+            self.encode_layers(encoder, transformer, &state.activations, state, 1, state.len);
+            self.encode_output_head(encoder, output_head, state);
             encoder.end_encoding();
+        }, state);
+        state.len += 1;
+        logits
+    }
+
+    /// Encodes into one command buffer, submits it, waits, and reads the state's logits.
+    fn run(
+        &self,
+        encode: impl FnOnce(&metal::CommandBufferRef),
+        state: &MetalDecodeState,
+    ) -> Vec<f32> {
+        objc::rc::autoreleasepool(|| {
+            let commands = self.matmul.command_queue().new_command_buffer();
+            encode(commands);
             commands.commit();
             commands.wait_until_completed();
             assert_eq!(
                 commands.status(),
                 MTLCommandBufferStatus::Completed,
-                "Metal decode command buffer failed"
+                "Metal command buffer failed"
             );
         });
-
-        state.len = cached_len;
-        // Shared logits are only read after the single completion wait above.
+        // Shared logits are only read after the completion wait above.
         unsafe {
             std::slice::from_raw_parts(state.logits.contents().cast::<f32>(), self.vocab_size)
         }
         .to_vec()
+    }
+
+    /// All transformer layers for `rows` positions starting at `start_pos`. Their K/V are
+    /// appended to the state's caches; the result is left in `activations.hidden`.
+    fn encode_layers(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        transformer: &Transformer,
+        activations: &Activations,
+        state: &MetalDecodeState,
+        rows: usize,
+        start_pos: usize,
+    ) {
+        assert_eq!(rows, activations.rows);
+        let cached_len = start_pos + rows;
+        assert!(cached_len <= activations.max_cached_len);
+        let a = activations;
+        let (blocks, _, _) = transformer.metal_parts();
+        for ((block, norms), cache) in blocks.iter().zip(&self.layers).zip(&state.caches) {
+            let (_, attention, _, ffn) = block.metal_parts();
+            let [wq, wk, wv, wo] = attention.projection_weights();
+            let [gate_proj, up_proj, down_proj] = ffn.projection_weights();
+            self.kernels.encode_rmsnorm_into(
+                encoder,
+                &a.hidden,
+                &norms.input.weight,
+                &a.normed,
+                rows,
+                self.hidden_dim,
+                norms.input.eps,
+            );
+            self.matmul
+                .encode_matmul(encoder, &a.normed, wq, &a.q, rows, self.q_dim, self.hidden_dim);
+            self.matmul
+                .encode_matmul(encoder, &a.normed, wk, &a.k, rows, self.kv_dim, self.hidden_dim);
+            self.matmul
+                .encode_matmul(encoder, &a.normed, wv, &a.v, rows, self.kv_dim, self.hidden_dim);
+            self.kernels.encode_qk_rmsnorm_rope(
+                encoder,
+                &a.q,
+                norms.q.as_ref().map(|norm| norm.weight.as_ref()),
+                &state.rope,
+                rows,
+                self.num_q_heads,
+                start_pos,
+                norms.q.as_ref().map_or(0.0, |norm| norm.eps),
+            );
+            self.kernels.encode_qk_rmsnorm_rope(
+                encoder,
+                &a.k,
+                norms.k.as_ref().map(|norm| norm.weight.as_ref()),
+                &state.rope,
+                rows,
+                self.num_kv_heads,
+                start_pos,
+                norms.k.as_ref().map_or(0.0, |norm| norm.eps),
+            );
+            self.kernels
+                .encode_kv_append(encoder, &a.k, &a.v, cache, start_pos, rows);
+            self.kernels.encode_attention_scores(
+                encoder,
+                &a.q,
+                cache,
+                &a.scores,
+                rows,
+                start_pos,
+                self.num_q_heads,
+                self.head_dim,
+            );
+            self.kernels
+                .encode_softmax(encoder, &a.scores, rows * self.num_q_heads, cached_len);
+            self.kernels.encode_weighted_v(
+                encoder,
+                &a.scores,
+                cache,
+                &a.attn_out,
+                rows,
+                cached_len,
+                self.num_q_heads,
+                self.head_dim,
+            );
+            self.matmul.encode_matmul(
+                encoder,
+                &a.attn_out,
+                wo,
+                &a.residual,
+                rows,
+                self.hidden_dim,
+                self.q_dim,
+            );
+            self.kernels
+                .encode_residual_add(encoder, &a.residual, &a.hidden, rows * self.hidden_dim);
+            self.kernels.encode_rmsnorm_into(
+                encoder,
+                &a.residual,
+                &norms.post_attn.weight,
+                &a.normed,
+                rows,
+                self.hidden_dim,
+                norms.post_attn.eps,
+            );
+            self.matmul.encode_matmul(
+                encoder,
+                &a.normed,
+                gate_proj,
+                &a.gate,
+                rows,
+                self.intermediate_size,
+                self.hidden_dim,
+            );
+            self.matmul.encode_matmul(
+                encoder,
+                &a.normed,
+                up_proj,
+                &a.up,
+                rows,
+                self.intermediate_size,
+                self.hidden_dim,
+            );
+            self.kernels
+                .encode_silu_mul(encoder, &a.gate, &a.up, rows * self.intermediate_size);
+            self.matmul.encode_matmul(
+                encoder,
+                &a.gate,
+                down_proj,
+                &a.hidden,
+                rows,
+                self.hidden_dim,
+                self.intermediate_size,
+            );
+            self.kernels
+                .encode_residual_add(encoder, &a.hidden, &a.residual, rows * self.hidden_dim);
+        }
+    }
+
+    /// Final norm (in place) and output head on the state's single-row hidden buffer.
+    fn encode_output_head(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        output_head: &OutputHead,
+        state: &MetalDecodeState,
+    ) {
+        self.kernels.encode_rmsnorm(
+            encoder,
+            &state.activations.hidden,
+            &self.final_norm.weight,
+            1,
+            self.hidden_dim,
+            self.final_norm.eps,
+        );
+        let (weight, _, _) = output_head.metal_parts();
+        self.matmul.encode_matmul(
+            encoder,
+            &state.activations.hidden,
+            weight,
+            &state.logits,
+            1,
+            self.vocab_size,
+            self.hidden_dim,
+        );
     }
 }
 
@@ -416,6 +454,7 @@ fn write_shared(buffer: &BufferRef, values: &[f32]) {
 mod tests {
     use super::*;
     use crate::attention::Attention;
+    use crate::kv_cache::KvCache;
     use crate::ffn::Ffn;
     use crate::transformer::TransformerBlock;
     use crate::weights::Weights;
@@ -496,8 +535,26 @@ mod tests {
         )
     }
 
+    fn max_abs_difference(actual: &[f32], expected: &[f32]) -> f32 {
+        assert_eq!(actual.len(), expected.len());
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(&actual, &expected)| {
+                assert!(actual.is_finite() && expected.is_finite());
+                (actual - expected).abs()
+            })
+            .fold(0.0, f32::max)
+    }
+
+    fn shared_prefix(buffer: &BufferRef, len: usize) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>(), len) }
+    }
+
+    /// The per-op path (CPU attention, norms and SiLU; each matmul its own Metal submission)
+    /// is the previous prefill implementation and the decode reference.
     #[test]
-    fn metal_decode_logits_match_per_op_after_prefill() {
+    fn metal_prefill_and_decode_match_per_op() {
         if metal::Device::system_default().is_none() {
             eprintln!("Metal device not available, skipping synthetic decode test");
             return;
@@ -510,24 +567,24 @@ mod tests {
         let prompt_len = 3;
         let capacity = prompt_len + 2;
         let mut seed = 419;
-        let mut prompt = random_values(prompt_len * HIDDEN_DIM, &mut seed);
+        let embeddings = random_values(prompt_len * HIDDEN_DIM, &mut seed);
+        let mut hidden = embeddings.clone();
         let mut cache = KvCache::new(2, KV_DIM);
-        transformer.forward(&mut prompt, prompt_len, 0, &mut cache);
-        let mut state = forward.new_state(&cache, prompt_len, capacity);
+        transformer.forward(&mut hidden, prompt_len, 0, &mut cache);
+        let expected = output_head.logits(&hidden[(prompt_len - 1) * HIDDEN_DIM..]);
 
-        // The prefill handoff must copy every layer's initialized prefix exactly.
-        for (gpu, cpu) in state.caches.iter().zip(cache.layers()) {
-            let keys = unsafe {
-                std::slice::from_raw_parts(gpu.keys().contents().cast::<f32>(), cpu.keys().len())
-            };
-            let values = unsafe {
-                std::slice::from_raw_parts(
-                    gpu.values().contents().cast::<f32>(),
-                    cpu.values().len(),
-                )
-            };
-            assert_eq!(keys, cpu.keys());
-            assert_eq!(values, cpu.values());
+        let (mut state, actual) =
+            forward.prefill(&transformer, &output_head, &embeddings, capacity);
+        assert_eq!(state.len(), prompt_len);
+        let max_abs = max_abs_difference(&actual, &expected);
+        eprintln!("Metal prefill vs per-op: max abs logit difference = {max_abs:.9e}");
+        assert!(max_abs <= 1e-5, "prefill logits differ by {max_abs}");
+        for (layer, (gpu, cpu)) in state.caches.iter().zip(cache.layers()).enumerate() {
+            let keys = max_abs_difference(shared_prefix(gpu.keys(), cpu.keys().len()), cpu.keys());
+            let values =
+                max_abs_difference(shared_prefix(gpu.values(), cpu.values().len()), cpu.values());
+            eprintln!("layer {layer} KV vs per-op: keys {keys:.9e}, values {values:.9e}");
+            assert!(keys <= 1e-5 && values <= 1e-5);
         }
 
         // Include a second token to exercise buffer reuse and the last capacity position.
@@ -537,12 +594,7 @@ mod tests {
             transformer.forward(&mut hidden, 1, start_pos, &mut cache);
             let expected = output_head.logits(&hidden);
             let actual = forward.decode(&transformer, &output_head, &mut state, &embedding);
-            assert_eq!(actual.len(), expected.len());
-            let mut max_abs = 0.0_f32;
-            for (&actual, &expected) in actual.iter().zip(&expected) {
-                assert!(actual.is_finite() && expected.is_finite());
-                max_abs = max_abs.max((actual - expected).abs());
-            }
+            let max_abs = max_abs_difference(&actual, &expected);
             eprintln!(
                 "Metal decode vs per-op at position {start_pos}: max abs difference = {max_abs:.9e}"
             );
