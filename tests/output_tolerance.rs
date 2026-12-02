@@ -50,6 +50,7 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
 
         let (free, _) = metal.greedy_with_logits(prompt, NUM_TOKENS);
         eprintln!("reference ids {name}: {tokens:?}");
+        eprintln!("metal ids {name}: {free:?}");
         let first = tokens.iter().zip(&free).position(|(r, m)| r != m);
         divergences.push((*name, first, first.map(|i| margin(&reference[i]))));
     }
