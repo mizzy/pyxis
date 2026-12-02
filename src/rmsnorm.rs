@@ -22,6 +22,7 @@ impl RmsNorm {
         for (value, weight) in x.iter_mut().zip(&self.weight) {
             *value *= factor * weight;
         }
+        crate::fp_noise::perturb(x);
     }
 }
 

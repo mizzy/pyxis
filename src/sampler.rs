@@ -1,4 +1,5 @@
 use crate::output_head::argmax;
+use rayon::prelude::*;
 use std::cell::Cell;
 
 const DEFAULT_RNG_SEED: u64 = 42;
@@ -32,32 +33,54 @@ impl Sampler {
     }
 
     fn apply_temperature(&self, logits: &mut [f32]) {
-        for logit in logits.iter_mut() {
-            *logit /= self.temperature;
-        }
+        let temperature = self.temperature;
+        logits
+            .par_iter_mut()
+            .for_each(|logit| *logit /= temperature);
     }
 
     fn apply_top_p_and_sample(&self, logits: &mut [f32]) -> usize {
         assert!(!logits.is_empty());
 
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        // Element-wise work in parallel gives the same values; the sum stays sequential.
         let mut probs = logits
-            .iter()
-            .enumerate()
-            .map(|(idx, &logit)| (idx, (logit - max).exp()))
+            .par_iter()
+            .map(|&logit| (logit - max).exp())
             .collect::<Vec<_>>();
-        let sum = probs.iter().map(|(_, prob)| prob).sum::<f32>();
+        let sum = probs.iter().sum::<f32>();
+        probs.par_iter_mut().for_each(|prob| *prob /= sum);
 
-        for (_, prob) in &mut probs {
-            *prob /= sum;
+        // Tokens below this probability hold under (1 - top_p) / 2 of the mass together, so
+        // the prefix normally lies among the tokens at or above it. Those are exactly the
+        // top of the full order, so their sorted prefix is the full sorted prefix. If they
+        // do not reach top_p (or NaN/odd top_p values), fall back to the whole vocabulary.
+        let threshold = (1.0 - self.top_p) / (2.0 * probs.len() as f32);
+        if sum.is_finite() && threshold > 0.0 {
+            let mut candidates = probs
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, prob)| prob >= threshold)
+                .collect::<Vec<_>>();
+            if let Some(cutoff_idx) = self.sort_top_p_prefix(&mut candidates) {
+                return self.sample_from(&candidates[..cutoff_idx]);
+            }
         }
+        let mut probs = probs.into_iter().enumerate().collect::<Vec<_>>();
+        let cutoff_idx = self.sort_top_p_prefix(&mut probs).unwrap_or(probs.len());
+        self.sample_from(&probs[..cutoff_idx])
+    }
 
+    /// Sorts the smallest prefix (by descending probability, ties by index) whose
+    /// cumulative sum reaches top_p and returns its length; None, with everything sorted,
+    /// if the whole slice does not reach it.
+    fn sort_top_p_prefix(&self, probs: &mut [(usize, f32)]) -> Option<usize> {
         // Index order preserves ties from the original stable probability sort.
         let compare = |a: &(usize, f32), b: &(usize, f32)| {
             b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
         };
         let mut k = 64.min(probs.len());
-        let mut cutoff_idx = probs.len();
         loop {
             if k < probs.len() {
                 probs.select_nth_unstable_by(k, compare);
@@ -69,17 +92,17 @@ impl Sampler {
             for (idx, (_, prob)) in probs[..k].iter().enumerate() {
                 cumulative += prob;
                 if cumulative >= self.top_p {
-                    cutoff_idx = idx + 1;
-                    break;
+                    return Some(idx + 1);
                 }
             }
-            if cutoff_idx <= k {
-                break;
+            if k == probs.len() {
+                return None;
             }
             k = (k * 2).min(probs.len());
         }
+    }
 
-        let filtered = &probs[..cutoff_idx];
+    fn sample_from(&self, filtered: &[(usize, f32)]) -> usize {
         let filtered_sum = filtered.iter().map(|(_, prob)| prob).sum::<f32>();
         let threshold = self.next_random_f32() * filtered_sum;
 
