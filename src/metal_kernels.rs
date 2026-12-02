@@ -65,6 +65,73 @@ kernel void rmsnorm(
     }
 }
 
+kernel void residual_rmsnorm(
+    device float* values [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    constant uint& width [[buffer(2)]],
+    constant float& eps [[buffer(3)]],
+    device float* output [[buffer(4)]],
+    device const float* residual [[buffer(5)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint3 group_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    uint row = group.x;
+    device float* x = values + row * width;
+    device const float* r = residual + row * width;
+    float sum = 0.0;
+    for (uint i = lane; i < width; i += group_size.x) {
+        float value = r[i] + x[i];
+        x[i] = value;
+        sum += value * value;
+    }
+    sum = threadgroup_sum(sum, partials, simd_lane, simd_group, simd_groups);
+    float factor = 1.0 / precise::sqrt(sum / float(width) + eps);
+
+    for (uint i = lane; i < width; i += group_size.x) {
+        output[row * width + i] = x[i] * (factor * weight[i]);
+    }
+}
+
+static inline void norm_rope_head(
+    device float* head,
+    device const float* weight,
+    device const float2* rope,
+    uint head_dim,
+    uint pos,
+    float eps,
+    uint has_norm,
+    threadgroup float* scratch,
+    uint lane,
+    uint simd_lane,
+    uint simd_group,
+    uint simd_groups)
+{
+    float value = head[lane];
+    if (has_norm != 0) {
+        float sum = threadgroup_sum(value * value, scratch, simd_lane, simd_group, simd_groups);
+        float factor = 1.0 / precise::sqrt(sum / float(head_dim) + eps);
+        value = value * (factor * weight[lane]);
+    }
+
+    // Stage every value before any RoPE writes.
+    scratch[lane] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_dim = head_dim / 2;
+    if (lane < half_dim) {
+        float2 cs = rope[pos * half_dim + lane];
+        float x0 = scratch[lane];
+        float x1 = scratch[lane + half_dim];
+        head[lane] = x0 * cs.x - x1 * cs.y;
+        head[lane + half_dim] = x1 * cs.x + x0 * cs.y;
+    }
+}
+
 kernel void qk_rmsnorm_rope(
     device float* values [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -82,26 +149,53 @@ kernel void qk_rmsnorm_rope(
     uint simd_groups [[simdgroups_per_threadgroup]])
 {
     uint head_index = group.x;
-    device float* head = values + head_index * head_dim;
-    float value = head[lane];
-    if (has_norm != 0) {
-        float sum = threadgroup_sum(value * value, scratch, simd_lane, simd_group, simd_groups);
-        float factor = 1.0 / precise::sqrt(sum / float(head_dim) + eps);
-        value = value * (factor * weight[lane]);
-    }
+    norm_rope_head(values + head_index * head_dim, weight, rope, head_dim,
+                   start_pos + head_index / num_heads, eps, has_norm, scratch,
+                   lane, simd_lane, simd_group, simd_groups);
+}
 
-    // Stage every value before any RoPE writes.
-    scratch[lane] = value;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint half_dim = head_dim / 2;
-    uint pos = start_pos + head_index / num_heads;
-    if (lane < half_dim) {
-        float2 cs = rope[pos * half_dim + lane];
-        float x0 = scratch[lane];
-        float x1 = scratch[lane + half_dim];
-        head[lane] = x0 * cs.x - x1 * cs.y;
-        head[lane + half_dim] = x1 * cs.x + x0 * cs.y;
+kernel void qk_rmsnorm_rope_kv_append(
+    device float* queries [[buffer(0)]],
+    device float* new_keys [[buffer(1)]],
+    device const float* new_values [[buffer(2)]],
+    device const float* q_weight [[buffer(3)]],
+    device const float* k_weight [[buffer(4)]],
+    device const float2* rope [[buffer(5)]],
+    device float* keys [[buffer(6)]],
+    device float* values [[buffer(7)]],
+    constant uint& head_dim [[buffer(8)]],
+    constant uint& num_q_heads [[buffer(9)]],
+    constant uint& num_kv_heads [[buffer(10)]],
+    constant uint& q_head_count [[buffer(11)]],
+    constant uint& start_pos [[buffer(12)]],
+    constant float& q_eps [[buffer(13)]],
+    constant float& k_eps [[buffer(14)]],
+    constant uint& has_q_norm [[buffer(15)]],
+    constant uint& has_k_norm [[buffer(16)]],
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    if (group.x < q_head_count) {
+        uint head_index = group.x;
+        norm_rope_head(queries + head_index * head_dim, q_weight, rope, head_dim,
+                       start_pos + head_index / num_q_heads, q_eps, has_q_norm, scratch,
+                       lane, simd_lane, simd_group, simd_groups);
+    } else {
+        uint head_index = group.x - q_head_count;
+        device float* head = new_keys + head_index * head_dim;
+        norm_rope_head(head, k_weight, rope, head_dim,
+                       start_pos + head_index / num_kv_heads, k_eps, has_k_norm, scratch,
+                       lane, simd_lane, simd_group, simd_groups);
+        // RoPE writes both halves from the first half's lanes; wait before copying K.
+        threadgroup_barrier(mem_flags::mem_device);
+        uint source = head_index * head_dim + lane;
+        uint target = (start_pos * num_kv_heads + head_index) * head_dim + lane;
+        keys[target] = head[lane];
+        values[target] = new_values[source];
     }
 }
 
@@ -292,7 +386,9 @@ impl MetalRopeTable {
 
 pub struct MetalKernels {
     rmsnorm: ComputePipelineState,
+    residual_rmsnorm: ComputePipelineState,
     qk_rmsnorm_rope: ComputePipelineState,
+    qk_rmsnorm_rope_kv_append: ComputePipelineState,
     kv_append: ComputePipelineState,
     attention_scores: ComputePipelineState,
     softmax: ComputePipelineState,
@@ -312,7 +408,9 @@ impl MetalKernels {
         };
         Ok(Self {
             rmsnorm: pipeline("rmsnorm")?,
+            residual_rmsnorm: pipeline("residual_rmsnorm")?,
             qk_rmsnorm_rope: pipeline("qk_rmsnorm_rope")?,
+            qk_rmsnorm_rope_kv_append: pipeline("qk_rmsnorm_rope_kv_append")?,
             kv_append: pipeline("kv_append")?,
             attention_scores: pipeline("attention_scores")?,
             softmax: pipeline("softmax")?,
@@ -360,8 +458,50 @@ impl MetalKernels {
         set_u32(encoder, 2, width);
         set_f32(encoder, 3, eps);
         encoder.set_buffer(4, Some(output), 0);
+        self.dispatch_rmsnorm(encoder, &self.rmsnorm, num_rows);
+    }
+
+    /// Add the residual in place and normalize into separate output storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_residual_rmsnorm(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        values: &BufferRef,
+        residual: &BufferRef,
+        weight: &BufferRef,
+        output: &BufferRef,
+        num_rows: usize,
+        width: usize,
+        eps: f32,
+    ) {
+        assert!(width > 0);
+        let count = num_rows.checked_mul(width).unwrap();
+        check_buffer(values, count);
+        check_buffer(residual, count);
+        check_buffer(output, count);
+        check_buffer(weight, width);
+        if num_rows == 0 {
+            return;
+        }
+        encoder.set_compute_pipeline_state(&self.residual_rmsnorm);
+        encoder.set_buffer(0, Some(values), 0);
+        encoder.set_buffer(1, Some(weight), 0);
+        set_u32(encoder, 2, width);
+        set_f32(encoder, 3, eps);
+        encoder.set_buffer(4, Some(output), 0);
+        encoder.set_buffer(5, Some(residual), 0);
+        self.dispatch_rmsnorm(encoder, &self.residual_rmsnorm, num_rows);
+    }
+
+    fn dispatch_rmsnorm(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineStateRef,
+        num_rows: usize,
+    ) {
         // One partial sum per SIMD group; a threadgroup has at most 32 of them.
         encoder.set_threadgroup_memory_length(0, f32_bytes(32));
+        // Use the original RMSNorm geometry for both kernels to preserve reduction order.
         let max_threads = 256.min(self.rmsnorm.max_total_threads_per_threadgroup());
         let simd_width = self.rmsnorm.thread_execution_width();
         let threads = if max_threads < simd_width {
@@ -369,6 +509,8 @@ impl MetalKernels {
         } else {
             max_threads / simd_width * simd_width
         };
+        assert_eq!(pipeline.thread_execution_width(), simd_width);
+        assert!(pipeline.max_total_threads_per_threadgroup() >= threads);
         encoder.dispatch_thread_groups(
             MTLSize::new(num_rows as u64, 1, 1),
             MTLSize::new(threads, 1, 1),
@@ -416,6 +558,79 @@ impl MetalKernels {
         encoder.set_threadgroup_memory_length(0, scratch_bytes);
         encoder.dispatch_thread_groups(
             MTLSize::new(head_count as u64, 1, 1),
+            MTLSize::new(head_dim as u64, 1, 1),
+        );
+    }
+
+    /// Normalize and rotate Q/K, then append K/V using the K heads' threadgroups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qk_rmsnorm_rope_kv_append(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        queries: &BufferRef,
+        new_keys: &BufferRef,
+        new_values: &BufferRef,
+        q_weight: Option<&BufferRef>,
+        k_weight: Option<&BufferRef>,
+        rope: &MetalRopeTable,
+        cache: &MetalLayerCache,
+        num_rows: usize,
+        num_q_heads: usize,
+        start_pos: usize,
+        q_eps: f32,
+        k_eps: f32,
+    ) {
+        let head_dim = rope.head_dim;
+        assert!(num_q_heads > 0 && cache.kv_dim.is_multiple_of(head_dim));
+        let num_kv_heads = cache.kv_dim / head_dim;
+        assert!(
+            head_dim as u64
+                <= self
+                    .qk_rmsnorm_rope_kv_append
+                    .max_total_threads_per_threadgroup()
+        );
+        assert_eq!(
+            self.qk_rmsnorm_rope_kv_append.thread_execution_width(),
+            self.qk_rmsnorm_rope.thread_execution_width()
+        );
+        let end_pos = start_pos.checked_add(num_rows).unwrap();
+        assert!(end_pos <= rope.capacity && end_pos <= cache.capacity);
+        let q_head_count = num_rows.checked_mul(num_q_heads).unwrap();
+        let kv_head_count = num_rows.checked_mul(num_kv_heads).unwrap();
+        check_buffer(queries, q_head_count.checked_mul(head_dim).unwrap());
+        check_buffer(new_keys, kv_head_count.checked_mul(head_dim).unwrap());
+        check_buffer(new_values, kv_head_count.checked_mul(head_dim).unwrap());
+        for weight in [q_weight, k_weight].into_iter().flatten() {
+            check_buffer(weight, head_dim);
+        }
+        if num_rows == 0 {
+            return;
+        }
+        encoder.set_compute_pipeline_state(&self.qk_rmsnorm_rope_kv_append);
+        encoder.set_buffer(0, Some(queries), 0);
+        encoder.set_buffer(1, Some(new_keys), 0);
+        encoder.set_buffer(2, Some(new_values), 0);
+        encoder.set_buffer(3, Some(q_weight.unwrap_or(queries)), 0);
+        encoder.set_buffer(4, Some(k_weight.unwrap_or(new_keys)), 0);
+        encoder.set_buffer(5, Some(&rope.buffer), 0);
+        encoder.set_buffer(6, Some(&cache.keys), 0);
+        encoder.set_buffer(7, Some(&cache.values), 0);
+        set_u32(encoder, 8, head_dim);
+        set_u32(encoder, 9, num_q_heads);
+        set_u32(encoder, 10, num_kv_heads);
+        set_u32(encoder, 11, q_head_count);
+        set_u32(encoder, 12, start_pos);
+        set_f32(encoder, 13, q_eps);
+        set_f32(encoder, 14, k_eps);
+        set_u32(encoder, 15, usize::from(q_weight.is_some()));
+        set_u32(encoder, 16, usize::from(k_weight.is_some()));
+        encoder.set_threadgroup_memory_length(0, f32_bytes(head_dim).div_ceil(16) * 16);
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                q_head_count.checked_add(kv_head_count).unwrap() as u64,
+                1,
+                1,
+            ),
             MTLSize::new(head_dim as u64, 1, 1),
         );
     }
