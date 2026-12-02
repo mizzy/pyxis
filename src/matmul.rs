@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn dot_product_bf16_matches_f32() {
         let input = vec![1.0, -2.0, 0.5, 4.0, 3.0];
-        let weight = vec![1.5, -0.25, 2.0, 0.125, -1.0];
+        let weight = [1.5, -0.25, 2.0, 0.125, -1.0];
         let weight_bf16: Vec<u16> = weight
             .iter()
             .map(|value: &f32| (value.to_bits() >> 16) as u16)
