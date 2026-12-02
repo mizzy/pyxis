@@ -228,7 +228,19 @@ impl Model {
         );
         let transformer = Transformer::new(blocks, final_norm, config.hidden_size);
         let output_weight = if config.tie_word_embeddings {
-            Weights::F32(embed_tokens_weight)
+            // A GGUF Q8_0 embedding table is the exact source of the F32 copy: each f32 is
+            // q * d with an 8-bit q and an f16 d, which f32 holds without rounding. The Metal
+            // head reads the Q8 table directly (same weight values; only the order of
+            // operations differs). The CPU path, the reference, keeps the F32 head.
+            let native_q8 = if use_metal && quantization.is_none() {
+                match tensor_store.tensor_weights("model.embed_tokens.weight")? {
+                    q8 @ Weights::Int8 { .. } => Some(q8),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            native_q8.unwrap_or(Weights::F32(embed_tokens_weight))
         } else {
             tensor_store.tensor_weights("lm_head.weight")?
         };
