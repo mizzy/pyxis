@@ -160,7 +160,7 @@ fn rmsnorm_matches_cpu_per_row() {
         return;
     };
     let mut seed = 11;
-    for width in [1, 17, HEAD_DIM, 2048] {
+    for width in [1, 17, HEAD_DIM, 2048, 2049, 4096] {
         let mut input = random_values(3 * width, &mut seed);
         input[..width].fill(0.0);
         let weights: Vec<_> = random_values(width, &mut seed)
@@ -177,11 +177,10 @@ fn rmsnorm_matches_cpu_per_row() {
         submit(&metal, |encoder| {
             kernels.encode_rmsnorm(encoder, &values, &weight, 3, width, EPS)
         });
-        assert_close(
+        assert_bits(
             &format!("rmsnorm width={width}"),
             &read(&values, input.len()),
             &expected,
-            2e-6,
         );
     }
 }

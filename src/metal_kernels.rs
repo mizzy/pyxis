@@ -30,11 +30,33 @@ kernel void rmsnorm(
     constant uint& width [[buffer(2)]],
     constant float& eps [[buffer(3)]],
     device float* output [[buffer(4)]],
-    uint row [[thread_position_in_grid]])
+    threadgroup float* squares [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint3 group_size [[threads_per_threadgroup]])
 {
+    uint row = group.x;
     device const float* x = input + row * width;
-    float factor = norm_factor(x, width, eps);
-    for (uint i = 0; i < width; ++i) {
+    threadgroup float factor;
+    // Stage all squares before any in-place writes.
+    for (uint i = lane; i < width; i += group_size.x) {
+        float value = x[i];
+        squares[i] = value * value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane == 0) {
+        // Preserve the CPU's sequential left-fold sum and factor arithmetic.
+        float sum = -0.0;
+        for (uint i = 0; i < width; ++i) {
+            sum += squares[i];
+        }
+        float mean_square = sum / float(width);
+        factor = 1.0 / precise::sqrt(mean_square + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lane; i < width; i += group_size.x) {
         output[row * width + i] = x[i] * (factor * weight[i]);
     }
 }
@@ -315,13 +337,33 @@ impl MetalKernels {
         check_buffer(input, num_rows.checked_mul(width).unwrap());
         check_buffer(output, num_rows.checked_mul(width).unwrap());
         check_buffer(weight, width);
+        if num_rows == 0 {
+            return;
+        }
+        let scratch_bytes = f32_bytes(width).div_ceil(16) * 16;
+        assert!(
+            scratch_bytes + self.rmsnorm.static_threadgroup_memory_length()
+                <= input.device().max_threadgroup_memory_length(),
+            "RMSNorm width exceeds device threadgroup memory limit"
+        );
         encoder.set_compute_pipeline_state(&self.rmsnorm);
         encoder.set_buffer(0, Some(input), 0);
         encoder.set_buffer(1, Some(weight), 0);
         set_u32(encoder, 2, width);
         set_f32(encoder, 3, eps);
         encoder.set_buffer(4, Some(output), 0);
-        dispatch(encoder, &self.rmsnorm, num_rows);
+        encoder.set_threadgroup_memory_length(0, scratch_bytes);
+        let max_threads = 256.min(self.rmsnorm.max_total_threads_per_threadgroup());
+        let simd_width = self.rmsnorm.thread_execution_width();
+        let threads = if max_threads < simd_width {
+            max_threads
+        } else {
+            max_threads / simd_width * simd_width
+        };
+        encoder.dispatch_thread_groups(
+            MTLSize::new(num_rows as u64, 1, 1),
+            MTLSize::new(threads, 1, 1),
+        );
     }
 
     /// In-place per-head normalization followed by half-split RoPE for either Q or K.
