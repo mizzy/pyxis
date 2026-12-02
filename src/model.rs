@@ -23,6 +23,8 @@ const INT4_BLOCK_SIZE: usize = 32;
 
 pub struct BenchmarkResult {
     pub load_time_ms: f64,
+    /// The untimed warm-up prefill: the first GPU submission after loading.
+    pub warmup_prefill_time_ms: f64,
     pub prefill_tokens: usize,
     pub prefill_time_ms: f64,
     pub prefill_tokens_per_sec: f64,
@@ -35,6 +37,10 @@ impl BenchmarkResult {
     pub fn display(&self) {
         eprintln!("=== Pyxis Benchmark ===");
         eprintln!("Model load:  {:.0} ms", self.load_time_ms);
+        eprintln!(
+            "Warm-up:     {} tokens in {:.0} ms (first prefill, not timed below)",
+            self.prefill_tokens, self.warmup_prefill_time_ms
+        );
         eprintln!(
             "Prefill:     {} tokens in {:.0} ms ({:.2} tokens/s)",
             self.prefill_tokens, self.prefill_time_ms, self.prefill_tokens_per_sec
@@ -421,6 +427,7 @@ impl Model {
         if token_ids.is_empty() {
             return BenchmarkResult {
                 load_time_ms: 0.0,
+                warmup_prefill_time_ms: 0.0,
                 prefill_tokens: 0,
                 prefill_time_ms: 0.0,
                 prefill_tokens_per_sec: 0.0,
@@ -431,6 +438,17 @@ impl Model {
         }
 
         let seq_len = token_ids.len();
+
+        // Untimed warm-up, as llama-bench does: one prefill and one decode step. The first GPU
+        // submission after loading pays a one-time cost. The sampler is not used, so the
+        // timed run below generates exactly what it would without the warm-up.
+        let warmup_start = Instant::now();
+        let (mut warmup_cache, warmup_logits) = self.prefill(&token_ids, 1);
+        let warmup_prefill_time_ms = elapsed_ms(warmup_start);
+        if max_tokens > 0 {
+            let token = crate::output_head::argmax(&warmup_logits) as u32;
+            self.decode_step(token, seq_len, &mut warmup_cache);
+        }
 
         // Prefill ends with the first logits and a decode-ready cache.
         let prefill_start = Instant::now();
@@ -462,6 +480,7 @@ impl Model {
 
         BenchmarkResult {
             load_time_ms: 0.0,
+            warmup_prefill_time_ms,
             prefill_tokens: seq_len,
             prefill_time_ms,
             prefill_tokens_per_sec: tokens_per_second(seq_len, prefill_time_ms),
@@ -728,6 +747,7 @@ mod tests {
     fn benchmark_result_has_positive_values() {
         let result = BenchmarkResult {
             load_time_ms: 10.0,
+            warmup_prefill_time_ms: 40.0,
             prefill_tokens: 5,
             prefill_time_ms: 20.0,
             prefill_tokens_per_sec: 250.0,
