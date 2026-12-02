@@ -49,6 +49,7 @@ impl Ffn {
         for (gate_value, up_value) in gate.iter_mut().zip(up) {
             *gate_value = silu(*gate_value) * up_value;
         }
+        crate::fp_noise::perturb(&mut gate);
 
         matmul(
             &gate,

@@ -298,6 +298,61 @@ impl Model {
         }
     }
 
+    /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
+    /// plus the logits for the token after the prompt.
+    fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+        assert!(!token_ids.is_empty());
+        let seq_len = token_ids.len();
+        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
+        for token_id in token_ids {
+            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
+        }
+        let mut kv_cache = self.new_kv_cache();
+        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
+        let last_start = (seq_len - 1) * self.hidden_dim;
+        let logits = self
+            .output_head
+            .logits(&x[last_start..last_start + self.hidden_dim]);
+        (decode_cache, logits)
+    }
+
+    /// Returns the logits that predict each of `forced`, feeding `forced` itself
+    /// (teacher forcing). Without `forced`, greedily decodes `num_tokens` tokens, EOS
+    /// included, and returns them with their logits.
+    fn logits_along(
+        &self,
+        prompt: &str,
+        num_tokens: usize,
+        forced: Option<&[u32]>,
+    ) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let prompt_ids = self.tokenizer.encode(prompt);
+        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens);
+        let mut tokens = Vec::with_capacity(num_tokens);
+        let mut all_logits = Vec::with_capacity(num_tokens);
+        for index in 0..num_tokens {
+            let token = match forced {
+                Some(forced) => forced[index],
+                None => crate::output_head::argmax(&logits) as u32,
+            };
+            tokens.push(token);
+            let next = (index + 1 < num_tokens)
+                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache));
+            all_logits.push(std::mem::replace(&mut logits, next.unwrap_or_default()));
+        }
+        (tokens, all_logits)
+    }
+
+    /// Greedy decoding that does not stop at EOS, with the logits behind each choice.
+    pub fn greedy_with_logits(&self, prompt: &str, num_tokens: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.logits_along(prompt, num_tokens, None)
+    }
+
+    /// The logits predicting each token of `tokens` when `tokens` follow `prompt`.
+    pub fn teacher_forced_logits(&self, prompt: &str, tokens: &[u32]) -> Vec<Vec<f32>> {
+        self.logits_along(prompt, tokens.len(), Some(tokens)).1
+    }
+
     /// Generates token IDs using greedy decoding, excluding EOS.
     pub fn greedy_token_ids(&self, prompt: &str, max_tokens: usize) -> Vec<u32> {
         let mut token_ids = self.tokenizer.encode(prompt);
@@ -307,17 +362,7 @@ impl Model {
             return generated_token_ids;
         }
 
-        let mut kv_cache = self.new_kv_cache();
-        let seq_len = token_ids.len();
-        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
-        for token_id in &token_ids {
-            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
-        }
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
-        let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
-        let last_start = (seq_len - 1) * self.hidden_dim;
-        let last_hidden = &x[last_start..last_start + self.hidden_dim];
-        let logits = self.output_head.logits(last_hidden);
+        let (mut decode_cache, logits) = self.prefill(&token_ids, max_tokens);
         let mut next_token_id = crate::output_head::argmax(&logits) as u32;
 
         for _ in 0..max_tokens {
@@ -338,23 +383,13 @@ impl Model {
 
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
         let mut token_ids = self.tokenizer.encode(prompt);
-        let mut kv_cache = self.new_kv_cache();
         let mut generated_token_ids = Vec::new();
 
         if token_ids.is_empty() || max_tokens == 0 {
             return String::new();
         }
 
-        let seq_len = token_ids.len();
-        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
-        for token_id in &token_ids {
-            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
-        }
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
-        let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
-        let last_start = (seq_len - 1) * self.hidden_dim;
-        let last_hidden = &x[last_start..last_start + self.hidden_dim];
-        let mut logits = self.output_head.logits(last_hidden);
+        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
         let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
         for _ in 0..max_tokens {
@@ -390,15 +425,11 @@ impl Model {
             };
         }
 
-        let mut kv_cache = self.new_kv_cache();
         let seq_len = token_ids.len();
 
+        // Prefill ends with the first logits and a decode-ready cache.
         let prefill_start = Instant::now();
-        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
-        for token_id in &token_ids {
-            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
-        }
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
         let prefill_time_ms = elapsed_ms(prefill_start);
 
         let mut decode_tokens = 0;
@@ -406,10 +437,6 @@ impl Model {
 
         if max_tokens > 0 {
             let decode_start = Instant::now();
-            let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
-            let last_start = (seq_len - 1) * self.hidden_dim;
-            let last_hidden = &x[last_start..last_start + self.hidden_dim];
-            let mut logits = self.output_head.logits(last_hidden);
             let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
             for _ in 0..max_tokens {

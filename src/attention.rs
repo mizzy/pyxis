@@ -138,8 +138,10 @@ impl Attention {
                         .sum::<f32>();
                     *score = dot / scale;
                 }
+                crate::fp_noise::perturb(&mut scores);
 
                 softmax(&mut scores);
+                crate::fp_noise::perturb(&mut scores);
 
                 let out_start = q_head * self.head_dim;
                 for (key_pos, score) in scores.iter().enumerate() {
@@ -152,6 +154,7 @@ impl Attention {
             }
         }
 
+        crate::fp_noise::perturb(&mut head_outputs);
         matmul(&head_outputs, &self.wo, hidden_dim, q_dim)
     }
 }
@@ -179,6 +182,7 @@ fn apply_rope(q_or_k: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
             head[i + half] = x1 * cos + x0 * sin;
         }
     }
+    crate::fp_noise::perturb(q_or_k);
 }
 
 fn softmax(scores: &mut [f32]) {

@@ -50,6 +50,7 @@ impl TransformerBlock {
         for ((value, residual), attention) in x.iter_mut().zip(residual).zip(attention_output) {
             *value = residual + attention;
         }
+        crate::fp_noise::perturb(x);
 
         let residual = x.to_vec();
         for position in x.chunks_exact_mut(hidden_dim) {
@@ -60,6 +61,7 @@ impl TransformerBlock {
         for ((value, residual), ffn) in x.iter_mut().zip(residual).zip(ffn_output) {
             *value = residual + ffn;
         }
+        crate::fp_noise::perturb(x);
     }
 }
 
