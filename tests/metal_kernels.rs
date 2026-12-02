@@ -1,0 +1,805 @@
+#![cfg(target_os = "macos")]
+
+use metal::{BufferRef, ComputeCommandEncoderRef, Device, MTLCommandBufferStatus};
+use pyxis::attention::{Attention, rope_cos_sin};
+use pyxis::ffn::Ffn;
+use pyxis::kv_cache::LayerCache;
+use pyxis::metal_kernels::{MetalKernels, MetalLayerCache, MetalRopeTable};
+use pyxis::metal_matmul::MetalMatmul;
+use pyxis::rmsnorm::RmsNorm;
+use pyxis::weights::Weights;
+use std::mem;
+
+const Q_HEADS: usize = 16;
+const KV_HEADS: usize = 8;
+const HEAD_DIM: usize = 128;
+const Q_DIM: usize = Q_HEADS * HEAD_DIM;
+const KV_DIM: usize = KV_HEADS * HEAD_DIM;
+const EPS: f32 = 1e-6;
+const THETA: f32 = 1_000_000.0;
+
+fn context() -> Option<(MetalMatmul, MetalKernels)> {
+    if Device::system_default().is_none() {
+        eprintln!("Metal device not available, skipping test");
+        return None;
+    }
+    // Shader compilation failures on a machine with Metal must fail, not silently skip.
+    let metal = MetalMatmul::new().expect("compile matmul pipelines");
+    let kernels = MetalKernels::new(metal.device()).expect("compile decode pipelines");
+    Some((metal, kernels))
+}
+
+fn submit(metal: &MetalMatmul, encode: impl FnOnce(&ComputeCommandEncoderRef)) {
+    // Default serial encoder, hazard tracking, and retained references.
+    let commands = metal.command_queue().new_command_buffer();
+    let encoder = commands.new_compute_command_encoder();
+    encode(encoder);
+    encoder.end_encoding();
+    commands.commit();
+    commands.wait_until_completed();
+    assert_eq!(commands.status(), MTLCommandBufferStatus::Completed);
+}
+
+fn read(buffer: &BufferRef, count: usize) -> Vec<f32> {
+    assert!(buffer.length() >= (count * mem::size_of::<f32>()) as u64);
+    // Every call follows GPU completion; all test buffers use shared storage.
+    unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>(), count) }.to_vec()
+}
+
+fn write(buffer: &BufferRef, values: &[f32]) {
+    assert!(buffer.length() >= mem::size_of_val(values) as u64);
+    // Only used before submitting work that accesses this buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), buffer.contents().cast(), values.len());
+    }
+}
+
+fn random_values(count: usize, seed: &mut u64) -> Vec<f32> {
+    (0..count)
+        .map(|_| {
+            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((*seed >> 40) as u32) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn assert_close(name: &str, actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len());
+    let mut max_abs = 0.0_f32;
+    for (&a, &b) in actual.iter().zip(expected) {
+        // Equal infinities represent causal masking. NaNs must fail the comparison.
+        let difference = if a == b { 0.0 } else { (a - b).abs() };
+        assert!(
+            !difference.is_nan(),
+            "{name}: NaN difference: actual={a}, expected={b}"
+        );
+        max_abs = max_abs.max(difference);
+    }
+    eprintln!("{name}: max abs difference = {max_abs:.9e}");
+    assert!(max_abs <= tolerance, "{name}: {max_abs} > {tolerance}");
+}
+
+fn assert_bits(name: &str, actual: &[f32], expected: &[f32]) {
+    assert_close(name, actual, expected, 0.0);
+    for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "{name}: bit mismatch at {index}");
+    }
+}
+
+// These references preserve the private helpers and loops in attention.rs/ffn.rs.
+// The complete chains below also exercise the public Attention::forward and Ffn::forward.
+fn cpu_rope(values: &mut [f32], start_pos: usize, num_heads: usize) {
+    for (pos, row) in values.chunks_exact_mut(num_heads * HEAD_DIM).enumerate() {
+        for head in row.chunks_exact_mut(HEAD_DIM) {
+            for i in 0..HEAD_DIM / 2 {
+                let (cos, sin) = rope_cos_sin(start_pos + pos, i, HEAD_DIM, THETA);
+                let x0 = head[i];
+                let x1 = head[i + HEAD_DIM / 2];
+                head[i] = x0 * cos - x1 * sin;
+                head[i + HEAD_DIM / 2] = x1 * cos + x0 * sin;
+            }
+        }
+    }
+}
+
+fn cpu_softmax(scores: &mut [f32]) {
+    let max = scores
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, |acc, score| acc.max(score));
+    let mut sum = 0.0;
+    for score in scores.iter_mut() {
+        *score = (*score - max).exp();
+        sum += *score;
+    }
+    for score in scores {
+        *score /= sum;
+    }
+}
+
+fn cpu_scores(queries: &[f32], keys: &[f32], num_rows: usize, start_pos: usize) -> Vec<f32> {
+    let cached_len = start_pos + num_rows;
+    let mut scores = vec![f32::NEG_INFINITY; num_rows * Q_HEADS * cached_len];
+    let scale = (HEAD_DIM as f32).sqrt();
+    for pos in 0..num_rows {
+        for q_head in 0..Q_HEADS {
+            let kv_head = q_head * KV_HEADS / Q_HEADS;
+            let q_start = pos * Q_DIM + q_head * HEAD_DIM;
+            for key_pos in 0..=start_pos + pos {
+                let k_start = key_pos * KV_DIM + kv_head * HEAD_DIM;
+                let dot = (0..HEAD_DIM)
+                    .map(|dim| queries[q_start + dim] * keys[k_start + dim])
+                    .sum::<f32>();
+                scores[(pos * Q_HEADS + q_head) * cached_len + key_pos] = dot / scale;
+            }
+        }
+    }
+    scores
+}
+
+fn cpu_weighted_v(scores: &[f32], values: &[f32], num_rows: usize, cached_len: usize) -> Vec<f32> {
+    let mut output = vec![0.0; num_rows * Q_DIM];
+    for pos in 0..num_rows {
+        for q_head in 0..Q_HEADS {
+            let kv_head = q_head * KV_HEADS / Q_HEADS;
+            let row = &scores[(pos * Q_HEADS + q_head) * cached_len..][..cached_len];
+            for (key_pos, score) in row.iter().enumerate() {
+                let v_start = key_pos * KV_DIM + kv_head * HEAD_DIM;
+                for dim in 0..HEAD_DIM {
+                    output[pos * Q_DIM + q_head * HEAD_DIM + dim] += score * values[v_start + dim];
+                }
+            }
+        }
+    }
+    output
+}
+
+#[test]
+fn rmsnorm_matches_cpu_per_row() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 11;
+    for width in [1, 17, HEAD_DIM, 2048, 2049, 4096] {
+        let mut input = random_values(3 * width, &mut seed);
+        input[..width].fill(0.0);
+        let weights: Vec<_> = random_values(width, &mut seed)
+            .iter()
+            .map(|x| x + 1.5)
+            .collect();
+        let norm = RmsNorm::new(weights.clone(), EPS);
+        let mut expected = input.clone();
+        for row in expected.chunks_exact_mut(width) {
+            norm.forward(row);
+        }
+        let values = metal.create_buffer(&input);
+        let weight = metal.create_buffer(&weights);
+        submit(&metal, |encoder| {
+            kernels.encode_rmsnorm(encoder, &values, &weight, 3, width, EPS)
+        });
+        assert_bits(
+            &format!("rmsnorm width={width}"),
+            &read(&values, input.len()),
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn qk_norm_rope_matches_cpu_at_zero_and_nonzero_start() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 23;
+    let capacity = 7;
+    let rope = MetalRopeTable::new(metal.device(), capacity, HEAD_DIM, THETA);
+    assert_eq!(rope.capacity(), capacity);
+    assert_eq!(rope.head_dim(), HEAD_DIM);
+    assert_eq!(
+        rope.buffer().length(),
+        (capacity * HEAD_DIM * mem::size_of::<f32>()) as u64
+    );
+    let mut expected_table = Vec::new();
+    for pos in 0..capacity {
+        for i in 0..HEAD_DIM / 2 {
+            let (cos, sin) = rope_cos_sin(pos, i, HEAD_DIM, THETA);
+            expected_table.extend([cos, sin]);
+        }
+    }
+    assert_bits(
+        "CPU RoPE table",
+        &read(rope.buffer(), capacity * HEAD_DIM),
+        &expected_table,
+    );
+
+    for num_heads in [Q_HEADS, KV_HEADS] {
+        for start_pos in [0, 4] {
+            for normalize in [true, false] {
+                let num_rows = 3;
+                let input = random_values(num_rows * num_heads * HEAD_DIM, &mut seed);
+                let weights: Vec<_> = random_values(HEAD_DIM, &mut seed)
+                    .iter()
+                    .map(|x| x + 1.5)
+                    .collect();
+                let norm = RmsNorm::new(weights.clone(), EPS);
+                let mut expected = input.clone();
+                if normalize {
+                    for head in expected.chunks_exact_mut(HEAD_DIM) {
+                        norm.forward(head);
+                    }
+                }
+                cpu_rope(&mut expected, start_pos, num_heads);
+                let values = metal.create_buffer(&input);
+                let weight = metal.create_buffer(&weights);
+                submit(&metal, |encoder| {
+                    kernels.encode_qk_rmsnorm_rope(
+                        encoder,
+                        &values,
+                        if normalize { Some(&weight) } else { None },
+                        &rope,
+                        num_rows,
+                        num_heads,
+                        start_pos,
+                        EPS,
+                    )
+                });
+                assert_bits(
+                    &format!("Q/K norm+RoPE heads={num_heads} start={start_pos} norm={normalize}"),
+                    &read(&values, input.len()),
+                    &expected,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn kv_append_matches_cpu_and_keeps_fixed_capacity() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 37;
+    let capacity = 7;
+    let cache = MetalLayerCache::new(metal.device(), capacity, KV_DIM);
+    let mut cpu = LayerCache::new(KV_DIM);
+    write(cache.keys(), &vec![0.125; capacity * KV_DIM]);
+    write(cache.values(), &vec![-0.5; capacity * KV_DIM]);
+    for (start_pos, rows) in [(0, 2), (2, 1), (3, 4)] {
+        let keys = random_values(rows * KV_DIM, &mut seed);
+        let values = random_values(rows * KV_DIM, &mut seed);
+        let k = metal.create_buffer(&keys);
+        let v = metal.create_buffer(&values);
+        cpu.append(&keys, &values, rows);
+        submit(&metal, |encoder| {
+            kernels.encode_kv_append(encoder, &k, &v, &cache, start_pos, rows)
+        });
+        let actual_k = read(cache.keys(), capacity * KV_DIM);
+        let actual_v = read(cache.values(), capacity * KV_DIM);
+        assert_bits("kv_append keys", &actual_k[..cpu.keys().len()], cpu.keys());
+        assert_bits(
+            "kv_append values",
+            &actual_v[..cpu.values().len()],
+            cpu.values(),
+        );
+        assert!(actual_k[cpu.keys().len()..].iter().all(|x| *x == 0.125));
+        assert!(actual_v[cpu.values().len()..].iter().all(|x| *x == -0.5));
+        assert_eq!(cache.capacity(), capacity);
+        assert_eq!(cache.kv_dim(), KV_DIM);
+        assert_eq!(
+            cache.keys().length(),
+            (capacity * KV_DIM * mem::size_of::<f32>()) as u64
+        );
+        assert_eq!(cache.values().length(), cache.keys().length());
+    }
+}
+
+#[test]
+fn attention_scores_match_cpu_with_gqa_and_causal_mask() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 41;
+    for (start_pos, rows) in [(0, 3), (3, 2), (6, 1)] {
+        let cached_len = start_pos + rows;
+        let queries = random_values(rows * Q_DIM, &mut seed);
+        let keys = random_values(cached_len * KV_DIM, &mut seed);
+        let cache = MetalLayerCache::new(metal.device(), 7, KV_DIM);
+        write(cache.keys(), &keys);
+        let q = metal.create_buffer(&queries);
+        let scores = metal.create_scratch_buffer(rows * Q_HEADS * cached_len);
+        submit(&metal, |encoder| {
+            kernels.encode_attention_scores(
+                encoder, &q, &cache, &scores, rows, start_pos, Q_HEADS, HEAD_DIM,
+            )
+        });
+        assert_close(
+            &format!("attention scores start={start_pos}"),
+            &read(&scores, rows * Q_HEADS * cached_len),
+            &cpu_scores(&queries, &keys, rows, start_pos),
+            1e-6,
+        );
+    }
+}
+
+#[test]
+fn softmax_matches_cpu_with_masks_and_large_scores() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 53;
+    let rows = 3 * Q_HEADS;
+    let width = 7;
+    let mut input = random_values(rows * width, &mut seed);
+    input[..7].copy_from_slice(&[
+        1000.0,
+        1001.0,
+        999.0,
+        -1000.0,
+        f32::NEG_INFINITY,
+        998.0,
+        997.0,
+    ]);
+    input[7..14].copy_from_slice(&[
+        0.0,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ]);
+    input[14..21].fill(0.0);
+    let mut expected = input.clone();
+    for row in expected.chunks_exact_mut(width) {
+        cpu_softmax(row);
+    }
+    let scores = metal.create_buffer(&input);
+    submit(&metal, |encoder| {
+        kernels.encode_softmax(encoder, &scores, rows, width)
+    });
+    assert_close("softmax", &read(&scores, input.len()), &expected, 2e-7);
+}
+
+#[test]
+fn weighted_v_matches_cpu_gqa_reduction() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 67;
+    let rows = 3;
+    let cached_len = 7;
+    let mut probabilities = random_values(rows * Q_HEADS * cached_len, &mut seed);
+    for row in probabilities.chunks_exact_mut(cached_len) {
+        cpu_softmax(row);
+    }
+    let values = random_values(cached_len * KV_DIM, &mut seed);
+    let cache = MetalLayerCache::new(metal.device(), cached_len, KV_DIM);
+    write(cache.values(), &values);
+    let scores = metal.create_buffer(&probabilities);
+    let output = metal.create_scratch_buffer(rows * Q_DIM);
+    submit(&metal, |encoder| {
+        kernels.encode_weighted_v(
+            encoder, &scores, &cache, &output, rows, cached_len, Q_HEADS, HEAD_DIM,
+        )
+    });
+    assert_close(
+        "weighted V",
+        &read(&output, rows * Q_DIM),
+        &cpu_weighted_v(&probabilities, &values, rows, cached_len),
+        1e-7,
+    );
+}
+
+#[test]
+fn silu_mul_matches_cpu_expression() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 71;
+    let mut gates = random_values(257, &mut seed);
+    gates[..6].copy_from_slice(&[-20.0, -1.0, -0.0, 0.0, 1.0, 20.0]);
+    let ups = random_values(gates.len(), &mut seed);
+    let expected: Vec<_> = gates
+        .iter()
+        .zip(&ups)
+        .map(|(&g, u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    let gate = metal.create_buffer(&gates);
+    let up = metal.create_buffer(&ups);
+    submit(&metal, |encoder| {
+        kernels.encode_silu_mul(encoder, &gate, &up, gates.len())
+    });
+    assert_close("silu_mul", &read(&gate, gates.len()), &expected, 2e-6);
+}
+
+#[test]
+fn residual_add_is_bit_identical_to_cpu() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 83;
+    let input = random_values(257, &mut seed);
+    let residual = random_values(input.len(), &mut seed);
+    let expected: Vec<_> = residual.iter().zip(&input).map(|(r, x)| r + x).collect();
+    let values = metal.create_buffer(&input);
+    let r = metal.create_buffer(&residual);
+    submit(&metal, |encoder| {
+        kernels.encode_residual_add(encoder, &values, &r, input.len())
+    });
+    assert_bits("residual_add", &read(&values, input.len()), &expected);
+}
+
+#[test]
+fn attention_chain_matches_attention_forward() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 97;
+    let hidden_dim = 64;
+    let capacity = 7;
+    let rope = MetalRopeTable::new(metal.device(), capacity, HEAD_DIM, THETA);
+    for normalize in [true, false] {
+        let mut weight = |count| {
+            random_values(count, &mut seed)
+                .iter()
+                .map(|x| x * 0.125)
+                .collect::<Vec<_>>()
+        };
+        let wq = weight(Q_DIM * hidden_dim);
+        let wk = weight(KV_DIM * hidden_dim);
+        let wv = weight(KV_DIM * hidden_dim);
+        let wo: Vec<_> = weight(hidden_dim * Q_DIM)
+            .iter()
+            .map(|x| x * 0.125)
+            .collect();
+        let q_norm: Vec<_> = random_values(HEAD_DIM, &mut seed)
+            .iter()
+            .map(|x| x + 1.5)
+            .collect();
+        let k_norm: Vec<_> = random_values(HEAD_DIM, &mut seed)
+            .iter()
+            .map(|x| x + 1.5)
+            .collect();
+        let wq_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wq),
+            len: wq.len(),
+        };
+        let wk_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wk),
+            len: wk.len(),
+        };
+        let wv_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wv),
+            len: wv.len(),
+        };
+        let wo_gpu = Weights::MetalF32 {
+            buffer: metal.create_buffer(&wo),
+            len: wo.len(),
+        };
+        let q_weight = metal.create_buffer(&q_norm);
+        let k_weight = metal.create_buffer(&k_norm);
+        let attention = Attention::new(
+            wq.into(),
+            wk.into(),
+            wv.into(),
+            wo.into(),
+            normalize.then(|| RmsNorm::new(q_norm, EPS)),
+            normalize.then(|| RmsNorm::new(k_norm, EPS)),
+            hidden_dim,
+            Q_HEADS,
+            KV_HEADS,
+            HEAD_DIM,
+            THETA,
+        );
+        let cache = MetalLayerCache::new(metal.device(), capacity, KV_DIM);
+        let mut cpu_cache = LayerCache::new(KV_DIM);
+        // Prefill, decode at nonzero start, a second chunk, and the last capacity position.
+        for (start_pos, rows) in [(0, 3), (3, 1), (4, 2), (6, 1)] {
+            let cached_len = start_pos + rows;
+            let input = random_values(rows * hidden_dim, &mut seed);
+            let expected = attention.forward(&input, rows, start_pos, &mut cpu_cache);
+            let x = metal.create_buffer(&input);
+            let q = metal.create_scratch_buffer(rows * Q_DIM);
+            let k = metal.create_scratch_buffer(rows * KV_DIM);
+            let v = metal.create_scratch_buffer(rows * KV_DIM);
+            let scores = metal.create_scratch_buffer(rows * Q_HEADS * cached_len);
+            let heads = metal.create_scratch_buffer(rows * Q_DIM);
+            let output = metal.create_scratch_buffer(rows * hidden_dim);
+            // Four matmuls and the full attention kernel chain, one encoder and one commit.
+            submit(&metal, |encoder| {
+                metal.encode_matmul(encoder, &x, &wq_gpu, &q, rows, Q_DIM, hidden_dim);
+                metal.encode_matmul(encoder, &x, &wk_gpu, &k, rows, KV_DIM, hidden_dim);
+                metal.encode_matmul(encoder, &x, &wv_gpu, &v, rows, KV_DIM, hidden_dim);
+                kernels.encode_qk_rmsnorm_rope(
+                    encoder,
+                    &q,
+                    if normalize { Some(&q_weight) } else { None },
+                    &rope,
+                    rows,
+                    Q_HEADS,
+                    start_pos,
+                    EPS,
+                );
+                kernels.encode_qk_rmsnorm_rope(
+                    encoder,
+                    &k,
+                    if normalize { Some(&k_weight) } else { None },
+                    &rope,
+                    rows,
+                    KV_HEADS,
+                    start_pos,
+                    EPS,
+                );
+                kernels.encode_kv_append(encoder, &k, &v, &cache, start_pos, rows);
+                kernels.encode_attention_scores(
+                    encoder, &q, &cache, &scores, rows, start_pos, Q_HEADS, HEAD_DIM,
+                );
+                kernels.encode_softmax(encoder, &scores, rows * Q_HEADS, cached_len);
+                kernels.encode_weighted_v(
+                    encoder, &scores, &cache, &heads, rows, cached_len, Q_HEADS, HEAD_DIM,
+                );
+                metal.encode_matmul(encoder, &heads, &wo_gpu, &output, rows, hidden_dim, Q_DIM);
+            });
+            assert_close(
+                &format!("Attention::forward start={start_pos} norm={normalize}"),
+                &read(&output, expected.len()),
+                &expected,
+                2e-5,
+            );
+            assert_close(
+                "attention K cache",
+                &read(cache.keys(), cpu_cache.keys().len()),
+                cpu_cache.keys(),
+                1e-5,
+            );
+            assert_close(
+                "attention V cache",
+                &read(cache.values(), cpu_cache.values().len()),
+                cpu_cache.values(),
+                3e-6,
+            );
+        }
+    }
+}
+
+#[test]
+fn encode_matmul_variants_are_bit_identical_to_synchronous() {
+    let Some((metal, _)) = context() else { return };
+    let mut seed = 101;
+    let rows = 3;
+    let out_features = 19;
+    for in_features in [17, 64, 5504] {
+        let input = random_values(rows * in_features, &mut seed);
+        let weights = random_values(out_features * in_features, &mut seed);
+        let x = metal.create_buffer(&input);
+        // Exercise reuse of a larger activation allocation as well.
+        let output = metal.create_scratch_buffer(rows * out_features + 7);
+        let w = metal.create_buffer(&weights);
+        let expected = metal.matmul_with_buffer(&input, &w, out_features, in_features);
+        let w = Weights::MetalF32 {
+            buffer: w,
+            len: weights.len(),
+        };
+        submit(&metal, |encoder| {
+            metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
+        });
+        assert_bits(
+            &format!("encode f32 in={in_features}"),
+            &read(&output, expected.len()),
+            &expected,
+        );
+        let bf16: Vec<_> = weights
+            .iter()
+            .map(|x| half::bf16::from_f32(*x).to_bits())
+            .collect();
+        let w = metal.create_buffer_raw(bf16.as_ptr().cast(), mem::size_of_val(bf16.as_slice()));
+        let expected = metal.matmul_bf16_with_buffer(&input, &w, out_features, in_features);
+        let w = Weights::MetalBf16 {
+            buffer: w,
+            len: bf16.len(),
+        };
+        submit(&metal, |encoder| {
+            metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
+        });
+        assert_bits(
+            &format!("encode bf16 in={in_features}"),
+            &read(&output, expected.len()),
+            &expected,
+        );
+    }
+    for (in_features, block_size) in [(64, 32), (73, 73), (16, 16)] {
+        let input = random_values(rows * in_features, &mut seed);
+        let weights = random_values(out_features * in_features, &mut seed);
+        let Weights::Int8 { data, scales, .. } = Weights::quantize_int8(&weights, block_size)
+        else {
+            unreachable!()
+        };
+        let w = metal.create_buffer_raw(data.as_ptr().cast(), data.len());
+        let scales = metal.create_buffer(&scales);
+        let x = metal.create_buffer(&input);
+        let output = metal.create_scratch_buffer(rows * out_features);
+        let expected =
+            metal.matmul_q8_with_buffer(&input, &w, &scales, block_size, out_features, in_features);
+        let w = Weights::MetalInt8 {
+            data: w,
+            scales,
+            block_size,
+            len: weights.len(),
+        };
+        submit(&metal, |encoder| {
+            metal.encode_matmul(encoder, &x, &w, &output, rows, out_features, in_features)
+        });
+        assert_bits(
+            &format!("encode q8 in={in_features} block={block_size}"),
+            &read(&output, expected.len()),
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn one_encoder_chain_equals_step_by_step_synchronous() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 113;
+    let rows = 3;
+    let hidden_dim = 64;
+    let intermediate = 96;
+    let input = random_values(rows * hidden_dim, &mut seed);
+    let norm_weights: Vec<_> = random_values(hidden_dim, &mut seed)
+        .iter()
+        .map(|x| x + 1.5)
+        .collect();
+    let gate_weights: Vec<_> = random_values(intermediate * hidden_dim, &mut seed)
+        .iter()
+        .map(|x| x * 0.125)
+        .collect();
+    let up_weights: Vec<_> = random_values(intermediate * hidden_dim, &mut seed)
+        .iter()
+        .map(|x| half::bf16::from_f32(x * 0.125).to_bits())
+        .collect();
+    let down_weights: Vec<_> = random_values(hidden_dim * intermediate, &mut seed)
+        .iter()
+        .map(|x| x * 0.125)
+        .collect();
+    let down_quantized = Weights::quantize_int8(&down_weights, 32);
+    let Weights::Int8 {
+        data,
+        scales,
+        block_size,
+        ..
+    } = &down_quantized
+    else {
+        unreachable!()
+    };
+    let norm_weight = metal.create_buffer(&norm_weights);
+    let gate_weight = metal.create_buffer(&gate_weights);
+    let up_weight = metal.create_buffer_raw(
+        up_weights.as_ptr().cast(),
+        mem::size_of_val(up_weights.as_slice()),
+    );
+    let down_weight = metal.create_buffer_raw(data.as_ptr().cast(), data.len());
+    let down_scales = metal.create_buffer(scales);
+    let residual = metal.create_buffer(&input);
+
+    // Reference: synchronous matmul APIs and one submission per standalone kernel.
+    let norm_sync = metal.create_buffer(&input);
+    submit(&metal, |encoder| {
+        kernels.encode_rmsnorm(encoder, &norm_sync, &norm_weight, rows, hidden_dim, EPS)
+    });
+    let normalized = read(&norm_sync, input.len());
+    let gate_sync = metal.matmul_with_buffer(&normalized, &gate_weight, intermediate, hidden_dim);
+    let up_sync = metal.matmul_bf16_with_buffer(&normalized, &up_weight, intermediate, hidden_dim);
+    let gate_sync = metal.create_buffer(&gate_sync);
+    let up_sync_buffer = metal.create_buffer(&up_sync);
+    submit(&metal, |encoder| {
+        kernels.encode_silu_mul(encoder, &gate_sync, &up_sync_buffer, rows * intermediate)
+    });
+    let activated = read(&gate_sync, rows * intermediate);
+    let down_sync = metal.matmul_q8_with_buffer(
+        &activated,
+        &down_weight,
+        &down_scales,
+        *block_size,
+        hidden_dim,
+        intermediate,
+    );
+    let output_sync = metal.create_buffer(&down_sync);
+    submit(&metal, |encoder| {
+        kernels.encode_residual_add(encoder, &output_sync, &residual, input.len())
+    });
+    let expected = read(&output_sync, input.len());
+
+    let norm = metal.create_buffer(&input);
+    let gate = metal.create_scratch_buffer(rows * intermediate);
+    let up = metal.create_scratch_buffer(rows * intermediate);
+    let output = metal.create_scratch_buffer(input.len());
+    let gate_weight = Weights::MetalF32 {
+        buffer: gate_weight,
+        len: gate_weights.len(),
+    };
+    let up_weight = Weights::MetalBf16 {
+        buffer: up_weight,
+        len: up_weights.len(),
+    };
+    let down_weight = Weights::MetalInt8 {
+        data: down_weight,
+        scales: down_scales,
+        block_size: *block_size,
+        len: down_weights.len(),
+    };
+    submit(&metal, |encoder| {
+        kernels.encode_rmsnorm(encoder, &norm, &norm_weight, rows, hidden_dim, EPS);
+        metal.encode_matmul(
+            encoder,
+            &norm,
+            &gate_weight,
+            &gate,
+            rows,
+            intermediate,
+            hidden_dim,
+        );
+        metal.encode_matmul(
+            encoder,
+            &norm,
+            &up_weight,
+            &up,
+            rows,
+            intermediate,
+            hidden_dim,
+        );
+        kernels.encode_silu_mul(encoder, &gate, &up, rows * intermediate);
+        metal.encode_matmul(
+            encoder,
+            &gate,
+            &down_weight,
+            &output,
+            rows,
+            hidden_dim,
+            intermediate,
+        );
+        kernels.encode_residual_add(encoder, &output, &residual, input.len());
+    });
+    assert_bits("one encoder norm", &read(&norm, input.len()), &normalized);
+    assert_bits(
+        "one encoder up projection",
+        &read(&up, up_sync.len()),
+        &up_sync,
+    );
+    assert_bits(
+        "one encoder SiLU gate",
+        &read(&gate, activated.len()),
+        &activated,
+    );
+    assert_bits(
+        "one encoder final output",
+        &read(&output, expected.len()),
+        &expected,
+    );
+
+    // Check the same mixed-format FFN against the real CPU implementation too.
+    let ffn = Ffn::new(
+        gate_weights.into(),
+        Weights::Bf16(up_weights),
+        down_quantized,
+        hidden_dim,
+        intermediate,
+    );
+    let cpu_norm = RmsNorm::new(norm_weights, EPS);
+    let mut cpu_input = input.clone();
+    for row in cpu_input.chunks_exact_mut(hidden_dim) {
+        cpu_norm.forward(row);
+    }
+    let cpu_output: Vec<_> = input
+        .iter()
+        .zip(ffn.forward(&cpu_input))
+        .map(|(residual, ffn)| residual + ffn)
+        .collect();
+    assert_close(
+        "FFN chain vs CPU",
+        &read(&output, expected.len()),
+        &cpu_output,
+        1e-5,
+    );
+}

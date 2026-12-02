@@ -54,6 +54,31 @@ impl Attention {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn projection_weights(&self) -> [&Weights; 4] {
+        [&self.wq, &self.wk, &self.wv, &self.wo]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn qk_norms(&self) -> [Option<&RmsNorm>; 2] {
+        [self.q_norm.as_ref(), self.k_norm.as_ref()]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn dimensions(&self) -> (usize, usize, usize, usize) {
+        (
+            self.hidden_dim,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rope_theta(&self) -> f32 {
+        self.rope_theta
+    }
+
     pub fn forward(
         &self,
         x: &[f32],
@@ -131,6 +156,14 @@ impl Attention {
     }
 }
 
+/// Compute one RoPE cosine/sine pair consistently for CPU attention and GPU tables.
+#[inline(never)]
+pub fn rope_cos_sin(pos: usize, i: usize, head_dim: usize, theta: f32) -> (f32, f32) {
+    let freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
+    let angle = pos as f32 * freq;
+    (angle.cos(), angle.sin())
+}
+
 fn apply_rope(q_or_k: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
     assert_eq!(q_or_k.len() % head_dim, 0);
     assert_eq!(head_dim % 2, 0);
@@ -138,10 +171,7 @@ fn apply_rope(q_or_k: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
     let half = head_dim / 2;
     for head in q_or_k.chunks_exact_mut(head_dim) {
         for i in 0..half {
-            let freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
-            let angle = pos as f32 * freq;
-            let cos = angle.cos();
-            let sin = angle.sin();
+            let (cos, sin) = rope_cos_sin(pos, i, head_dim, theta);
             let x0 = head[i];
             let x1 = head[i + half];
 

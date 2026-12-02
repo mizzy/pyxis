@@ -3,6 +3,8 @@ use crate::embedding::Embedding;
 use crate::ffn::Ffn;
 use crate::gguf::GgufFile;
 use crate::kv_cache::KvCache;
+#[cfg(target_os = "macos")]
+use crate::metal_forward::{MetalDecodeState, MetalForward};
 use crate::output_head::OutputHead;
 use crate::rmsnorm::RmsNorm;
 use crate::safetensors::TensorStore;
@@ -53,6 +55,8 @@ pub struct Model {
     embedding: Embedding,
     transformer: Transformer,
     output_head: OutputHead,
+    #[cfg(target_os = "macos")]
+    metal_forward: Option<MetalForward>,
     sampler: Sampler,
     hidden_dim: usize,
     num_layers: usize,
@@ -78,6 +82,12 @@ struct ModelConfig {
 enum Quantization {
     Int8,
     Int4,
+}
+
+enum DecodeCache {
+    Cpu(KvCache),
+    #[cfg(target_os = "macos")]
+    Metal(MetalDecodeState),
 }
 
 impl Model {
@@ -225,12 +235,20 @@ impl Model {
         let output_weight = prepare_weights(output_weight, config.vocab_size, config.hidden_size);
         let output_head = OutputHead::new(output_weight, config.vocab_size, config.hidden_size);
         let sampler = Sampler::new(0.7, 0.9, 1.2);
+        #[cfg(target_os = "macos")]
+        let metal_forward = if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+            MetalForward::new(metal, &transformer, &output_head).map_err(io::Error::other)?
+        } else {
+            None
+        };
 
         Ok(Self {
             tokenizer,
             embedding,
             transformer,
             output_head,
+            #[cfg(target_os = "macos")]
+            metal_forward,
             sampler,
             hidden_dim: config.hidden_size,
             num_layers: config.num_hidden_layers,
@@ -241,6 +259,81 @@ impl Model {
 
     pub fn new_kv_cache(&self) -> KvCache {
         KvCache::new(self.num_layers, self.kv_dim)
+    }
+
+    fn new_decode_cache(
+        &self,
+        cache: KvCache,
+        prompt_len: usize,
+        max_tokens: usize,
+    ) -> DecodeCache {
+        #[cfg(target_os = "macos")]
+        if let Some(forward) = &self.metal_forward {
+            let capacity = prompt_len
+                .checked_add(max_tokens)
+                .expect("Metal decode capacity overflow: prompt length + max tokens");
+            return DecodeCache::Metal(forward.new_state(&cache, prompt_len, capacity));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (prompt_len, max_tokens);
+        DecodeCache::Cpu(cache)
+    }
+
+    fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
+        let embedding = self.embedding.lookup(token_id as usize);
+        match cache {
+            DecodeCache::Cpu(cache) => {
+                let mut x = embedding.to_vec();
+                self.transformer.forward(&mut x, 1, start_pos, cache);
+                self.output_head.logits(&x)
+            }
+            #[cfg(target_os = "macos")]
+            DecodeCache::Metal(state) => {
+                assert_eq!(state.len(), start_pos);
+                self.metal_forward
+                    .as_ref()
+                    .expect("Metal decode state requires Metal forward")
+                    .decode(&self.transformer, &self.output_head, state, embedding)
+            }
+        }
+    }
+
+    /// Generates token IDs using greedy decoding, excluding EOS.
+    pub fn greedy_token_ids(&self, prompt: &str, max_tokens: usize) -> Vec<u32> {
+        let mut token_ids = self.tokenizer.encode(prompt);
+        let mut generated_token_ids = Vec::new();
+
+        if token_ids.is_empty() || max_tokens == 0 {
+            return generated_token_ids;
+        }
+
+        let mut kv_cache = self.new_kv_cache();
+        let seq_len = token_ids.len();
+        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
+        for token_id in &token_ids {
+            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
+        }
+        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
+        let last_start = (seq_len - 1) * self.hidden_dim;
+        let last_hidden = &x[last_start..last_start + self.hidden_dim];
+        let logits = self.output_head.logits(last_hidden);
+        let mut next_token_id = crate::output_head::argmax(&logits) as u32;
+
+        for _ in 0..max_tokens {
+            if next_token_id == self.eos_token_id {
+                break;
+            }
+
+            generated_token_ids.push(next_token_id);
+            token_ids.push(next_token_id);
+
+            let start_pos = token_ids.len() - 1;
+            let logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            next_token_id = crate::output_head::argmax(&logits) as u32;
+        }
+
+        generated_token_ids
     }
 
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
@@ -258,6 +351,7 @@ impl Model {
             x.extend_from_slice(self.embedding.lookup(*token_id as usize));
         }
         self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
         let last_start = (seq_len - 1) * self.hidden_dim;
         let last_hidden = &x[last_start..last_start + self.hidden_dim];
         let mut logits = self.output_head.logits(last_hidden);
@@ -274,11 +368,8 @@ impl Model {
             generated_token_ids.push(next_token_id);
             token_ids.push(next_token_id);
 
-            let mut x = self.embedding.lookup(next_token_id as usize).to_vec();
             let start_pos = token_ids.len() - 1;
-            self.transformer
-                .forward(&mut x, 1, start_pos, &mut kv_cache);
-            let mut logits = self.output_head.logits(&x);
+            let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
             next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
         }
 
@@ -315,6 +406,7 @@ impl Model {
 
         if max_tokens > 0 {
             let decode_start = Instant::now();
+            let mut decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
             let last_start = (seq_len - 1) * self.hidden_dim;
             let last_hidden = &x[last_start..last_start + self.hidden_dim];
             let mut logits = self.output_head.logits(last_hidden);
@@ -328,11 +420,8 @@ impl Model {
                 decode_tokens += 1;
                 token_ids.push(next_token_id);
 
-                let mut x = self.embedding.lookup(next_token_id as usize).to_vec();
                 let start_pos = token_ids.len() - 1;
-                self.transformer
-                    .forward(&mut x, 1, start_pos, &mut kv_cache);
-                let mut logits = self.output_head.logits(&x);
+                let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
                 next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
             }
 

@@ -1,3 +1,4 @@
+use crate::weights::Weights;
 use metal::*;
 use std::ffi::c_void;
 use std::mem;
@@ -267,7 +268,10 @@ struct MatmulShape {
 #[derive(Clone, Copy)]
 enum KernelKind<'a> {
     Dense,
-    Q8 { scales: &'a Buffer, block_size: u32 },
+    Q8 {
+        scales: &'a BufferRef,
+        block_size: u32,
+    },
 }
 
 pub struct MetalMatmul {
@@ -309,6 +313,22 @@ impl MetalMatmul {
             pipeline_bf16,
             pipeline_q8,
         })
+    }
+
+    pub fn device(&self) -> &DeviceRef {
+        &self.device
+    }
+
+    pub fn command_queue(&self) -> &CommandQueueRef {
+        &self.command_queue
+    }
+
+    /// Allocate shared activation storage. The caller synchronizes CPU access with GPU work.
+    pub fn create_scratch_buffer(&self, num_elements: usize) -> Buffer {
+        self.device.new_buffer(
+            num_elements.checked_mul(mem::size_of::<f32>()).unwrap() as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
     }
 
     pub fn matmul(
@@ -389,6 +409,84 @@ impl MetalMatmul {
         out_features: usize,
         in_features: usize,
     ) -> Vec<f32> {
+        let kind = Self::q8_kind(scales_buffer, block_size, out_features, in_features);
+
+        self.matmul_with_pipeline(
+            &self.pipeline_q8,
+            input,
+            weight_buffer,
+            MatmulShape {
+                out_features,
+                in_features,
+            },
+            mem::size_of::<i8>(),
+            kind,
+        )
+    }
+
+    /// Encode into a serial encoder without ending it or submitting any GPU work.
+    /// All buffers must belong to this device; input/output may be larger scratch buffers.
+    /// Output must not alias input or weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_matmul(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &Weights,
+        output: &BufferRef,
+        num_rows: usize,
+        out_features: usize,
+        in_features: usize,
+    ) {
+        assert_eq!(weight.len(), out_features * in_features);
+        let (pipeline, buffer, element_size, kind) = match weight {
+            Weights::MetalF32 { buffer, .. } => (
+                &self.pipeline_f32,
+                buffer,
+                mem::size_of::<f32>(),
+                KernelKind::Dense,
+            ),
+            Weights::MetalBf16 { buffer, .. } => (
+                &self.pipeline_bf16,
+                buffer,
+                mem::size_of::<u16>(),
+                KernelKind::Dense,
+            ),
+            Weights::MetalInt8 {
+                data,
+                scales,
+                block_size,
+                ..
+            } => (
+                &self.pipeline_q8,
+                data,
+                mem::size_of::<i8>(),
+                Self::q8_kind(scales, *block_size, out_features, in_features),
+            ),
+            _ => panic!("encode_matmul requires Metal weights"),
+        };
+        self.encode_with_pipeline(
+            pipeline,
+            encoder,
+            input,
+            buffer,
+            output,
+            num_rows,
+            MatmulShape {
+                out_features,
+                in_features,
+            },
+            element_size,
+            kind,
+        );
+    }
+
+    fn q8_kind(
+        scales_buffer: &BufferRef,
+        block_size: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> KernelKind<'_> {
         assert!(block_size > 0);
         assert!(
             block_size == 32 || block_size == in_features,
@@ -405,20 +503,10 @@ impl MetalMatmul {
         let block_size_u32 =
             u32::try_from(block_size).expect("block_size exceeds Metal shader uint range");
 
-        self.matmul_with_pipeline(
-            &self.pipeline_q8,
-            input,
-            weight_buffer,
-            MatmulShape {
-                out_features,
-                in_features,
-            },
-            mem::size_of::<i8>(),
-            KernelKind::Q8 {
-                scales: scales_buffer,
-                block_size: block_size_u32,
-            },
-        )
+        KernelKind::Q8 {
+            scales: scales_buffer,
+            block_size: block_size_u32,
+        }
     }
 
     fn matmul_with_pipeline(
@@ -446,28 +534,67 @@ impl MetalMatmul {
             return Vec::new();
         }
 
+        let input_buf = self.create_buffer(input);
+        let output_buf = self.create_scratch_buffer(num_rows * out_features);
+        let command_buffer = self.command_queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        self.encode_with_pipeline(
+            pipeline,
+            encoder,
+            &input_buf,
+            weight_buffer,
+            &output_buf,
+            num_rows,
+            shape,
+            weight_element_size,
+            kind,
+        );
+        encoder.end_encoding();
+
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+
+        let ptr = output_buf.contents() as *const f32;
+        unsafe { std::slice::from_raw_parts(ptr, num_rows * out_features) }.to_vec()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_with_pipeline(
+        &self,
+        pipeline: &ComputePipelineState,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &BufferRef,
+        output: &BufferRef,
+        num_rows: usize,
+        shape: MatmulShape,
+        weight_element_size: usize,
+        kind: KernelKind<'_>,
+    ) {
+        let MatmulShape {
+            out_features,
+            in_features,
+        } = shape;
+        assert!(in_features > 0);
+        assert!(input.length() >= (num_rows * in_features * mem::size_of::<f32>()) as u64);
+        assert!(output.length() >= (num_rows * out_features * mem::size_of::<f32>()) as u64);
+        assert_eq!(
+            weight.length(),
+            (out_features * in_features * weight_element_size) as u64
+        );
+        if out_features == 0 || num_rows == 0 {
+            return;
+        }
+
         let in_features_u32 =
             u32::try_from(in_features).expect("in_features exceeds Metal shader uint range");
         let out_features_u32 =
             u32::try_from(out_features).expect("out_features exceeds Metal shader uint range");
 
-        let input_buf = self.device.new_buffer_with_data(
-            input.as_ptr() as *const c_void,
-            mem::size_of_val(input) as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
-        let output_buf = self.device.new_buffer(
-            (num_rows * out_features * mem::size_of::<f32>()) as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
-
-        let command_buffer = self.command_queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-
         encoder.set_compute_pipeline_state(pipeline);
-        encoder.set_buffer(0, Some(&input_buf), 0);
-        encoder.set_buffer(1, Some(weight_buffer), 0);
-        encoder.set_buffer(2, Some(&output_buf), 0);
+        encoder.set_buffer(0, Some(input), 0);
+        encoder.set_buffer(1, Some(weight), 0);
+        encoder.set_buffer(2, Some(output), 0);
         encoder.set_bytes(
             3,
             mem::size_of::<u32>() as u64,
@@ -505,12 +632,5 @@ impl MetalMatmul {
         let grid_size = MTLSize::new(THREADS_PER_ROW, grid_y, num_rows as u64);
         let threadgroup_size = MTLSize::new(THREADS_PER_ROW, 1, 1);
         encoder.dispatch_threads(grid_size, threadgroup_size);
-        encoder.end_encoding();
-
-        command_buffer.commit();
-        command_buffer.wait_until_completed();
-
-        let ptr = output_buf.contents() as *const f32;
-        unsafe { std::slice::from_raw_parts(ptr, num_rows * out_features) }.to_vec()
     }
 }

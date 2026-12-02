@@ -23,6 +23,11 @@ impl OutputHead {
         matmul(hidden_state, &self.weight, self.vocab_size, self.hidden_dim)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&Weights, usize, usize) {
+        (&self.weight, self.vocab_size, self.hidden_dim)
+    }
+
     pub fn greedy(&self, hidden_state: &[f32]) -> usize {
         argmax(&self.logits(hidden_state))
     }
