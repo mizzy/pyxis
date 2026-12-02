@@ -211,76 +211,126 @@ kernel void kv_append(
     values[offset + i] = new_values[i];
 }
 
-kernel void attention_scores(
+// Specialize register arrays to the model's head dimension, including small test models.
+constant uint ATTENTION_HEAD_DIM = __ATTENTION_HEAD_DIM__;
+constant uint ATTENTION_SIMD_WIDTH = 32;
+constant uint ATTENTION_SIMD_GROUPS = 4;
+constant uint ATTENTION_DIMS_PER_LANE =
+    (ATTENTION_HEAD_DIM + ATTENTION_SIMD_WIDTH - 1) / ATTENTION_SIMD_WIDTH;
+
+kernel void attention(
     device const float* queries [[buffer(0)]],
     device const float* keys [[buffer(1)]],
-    device float* scores [[buffer(2)]],
-    constant uint& num_q_heads [[buffer(3)]],
-    constant uint& num_kv_heads [[buffer(4)]],
-    constant uint& head_dim [[buffer(5)]],
-    constant uint& cached_len [[buffer(6)]],
-    constant uint& start_pos [[buffer(7)]],
-    constant float& scale [[buffer(8)]],
-    uint i [[thread_position_in_grid]])
+    device const float* values [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint& num_q_heads [[buffer(4)]],
+    constant uint& num_kv_heads [[buffer(5)]],
+    constant uint& start_pos [[buffer(6)]],
+    constant float& scale [[buffer(7)]],
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
 {
-    uint key_pos = i % cached_len;
-    uint q_head = (i / cached_len) % num_q_heads;
-    uint pos = i / (cached_len * num_q_heads);
-    if (key_pos > start_pos + pos) {
-        scores[i] = -INFINITY;
+    uint pos = group.x / num_q_heads;
+    uint q_head = group.x % num_q_heads;
+    uint kv_head = q_head * num_kv_heads / num_q_heads;
+    uint q_start = group.x * ATTENTION_HEAD_DIM;
+    uint kv_dim = num_kv_heads * ATTENTION_HEAD_DIM;
+    uint attended_len = start_pos + pos + 1;
+    float query[ATTENTION_DIMS_PER_LANE];
+    float acc[ATTENTION_DIMS_PER_LANE];
+    #pragma unroll
+    for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+        // Adjacent lanes load adjacent dimensions for coalesced K/V access.
+        uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+        query[i] = dim < ATTENTION_HEAD_DIM ? queries[q_start + dim] : 0.0;
+        acc[i] = 0.0;
+    }
+
+    float maximum = -INFINITY;
+    float sum = 0.0;
+    // Each SIMD group visits its causal keys once; future positions are never read.
+    for (uint key_pos = simd_group; key_pos < attended_len; key_pos += ATTENTION_SIMD_GROUPS) {
+        uint kv_start = key_pos * kv_dim + kv_head * ATTENTION_HEAD_DIM;
+        float dot = -0.0;
+        #pragma unroll
+        for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+            uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+            if (dim < ATTENTION_HEAD_DIM) {
+                dot += query[i] * keys[kv_start + dim];
+            }
+        }
+        float score = simd_sum(dot) / scale;
+        float rescale = 1.0;
+        float weight = 1.0;
+        if (key_pos == simd_group) {
+            maximum = score;
+            rescale = 0.0;
+        } else if (score > maximum) {
+            rescale = precise::exp(maximum - score);
+            maximum = score;
+        } else {
+            weight = precise::exp(score - maximum);
+        }
+        sum = sum * rescale + weight;
+        #pragma unroll
+        for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+            uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+            if (dim < ATTENTION_HEAD_DIM) {
+                acc[i] = acc[i] * rescale + weight * values[kv_start + dim];
+            }
+        }
+    }
+
+    threadgroup float* group_max = scratch;
+    threadgroup float* group_sum = group_max + ATTENTION_SIMD_GROUPS;
+    threadgroup float* group_acc = group_sum + ATTENTION_SIMD_GROUPS;
+    if (simd_lane == 0) {
+        group_max[simd_group] = maximum;
+        group_sum[simd_group] = sum;
+    }
+    #pragma unroll
+    for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+        uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+        if (dim < ATTENTION_HEAD_DIM) {
+            group_acc[simd_group * ATTENTION_HEAD_DIM + dim] = acc[i];
+        }
+        acc[i] = 0.0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group != 0) {
         return;
     }
-    uint kv_head = q_head * num_kv_heads / num_q_heads;
-    uint q_start = (pos * num_q_heads + q_head) * head_dim;
-    uint k_start = (key_pos * num_kv_heads + kv_head) * head_dim;
-    float dot = -0.0;
-    for (uint dim = 0; dim < head_dim; ++dim) {
-        dot += queries[q_start + dim] * keys[k_start + dim];
-    }
-    scores[i] = dot / scale;
-}
 
-kernel void softmax(
-    device float* scores [[buffer(0)]],
-    constant uint& width [[buffer(1)]],
-    uint row [[thread_position_in_grid]])
-{
-    device float* x = scores + row * width;
-    float maximum = -INFINITY;
-    for (uint i = 0; i < width; ++i) {
-        maximum = max(maximum, x[i]);
+    maximum = -INFINITY;
+    #pragma unroll
+    for (uint g = 0; g < ATTENTION_SIMD_GROUPS; ++g) {
+        maximum = max(maximum, group_max[g]);
     }
-    float sum = 0.0;
-    for (uint i = 0; i < width; ++i) {
-        x[i] = precise::exp(x[i] - maximum);
-        sum += x[i];
+    sum = 0.0;
+    #pragma unroll
+    for (uint g = 0; g < ATTENTION_SIMD_GROUPS; ++g) {
+        // Empty groups (L < 4) have no maximum to subtract or accumulator to merge.
+        if (group_sum[g] > 0.0) {
+            float weight = group_max[g] == maximum ? 1.0 : precise::exp(group_max[g] - maximum);
+            sum += group_sum[g] * weight;
+            #pragma unroll
+            for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+                uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+                if (dim < ATTENTION_HEAD_DIM) {
+                    acc[i] += group_acc[g * ATTENTION_HEAD_DIM + dim] * weight;
+                }
+            }
+        }
     }
-    for (uint i = 0; i < width; ++i) {
-        x[i] /= sum;
+    #pragma unroll
+    for (uint i = 0; i < ATTENTION_DIMS_PER_LANE; ++i) {
+        uint dim = simd_lane + i * ATTENTION_SIMD_WIDTH;
+        if (dim < ATTENTION_HEAD_DIM) {
+            output[q_start + dim] = acc[i] / sum;
+        }
     }
-}
-
-kernel void weighted_v(
-    device const float* scores [[buffer(0)]],
-    device const float* values [[buffer(1)]],
-    device float* output [[buffer(2)]],
-    constant uint& num_q_heads [[buffer(3)]],
-    constant uint& num_kv_heads [[buffer(4)]],
-    constant uint& head_dim [[buffer(5)]],
-    constant uint& cached_len [[buffer(6)]],
-    uint i [[thread_position_in_grid]])
-{
-    uint dim = i % head_dim;
-    uint q_head = (i / head_dim) % num_q_heads;
-    uint pos = i / (head_dim * num_q_heads);
-    uint kv_head = q_head * num_kv_heads / num_q_heads;
-    uint score_start = (pos * num_q_heads + q_head) * cached_len;
-    float sum = 0.0;
-    for (uint key_pos = 0; key_pos < cached_len; ++key_pos) {
-        uint v_start = (key_pos * num_kv_heads + kv_head) * head_dim;
-        sum += scores[score_start + key_pos] * values[v_start + dim];
-    }
-    output[i] = sum;
 }
 
 kernel void silu_mul(
@@ -390,18 +440,20 @@ pub struct MetalKernels {
     qk_rmsnorm_rope: ComputePipelineState,
     qk_rmsnorm_rope_kv_append: ComputePipelineState,
     kv_append: ComputePipelineState,
-    attention_scores: ComputePipelineState,
-    softmax: ComputePipelineState,
-    weighted_v: ComputePipelineState,
+    attention: ComputePipelineState,
+    attention_head_dim: usize,
     silu_mul: ComputePipelineState,
     residual_add: ComputePipelineState,
 }
 
 impl MetalKernels {
-    pub fn new(device: &DeviceRef) -> Result<Self, String> {
+    /// Compile pipelines with attention's register arrays sized for this model's head dimension.
+    pub fn new(device: &DeviceRef, head_dim: usize) -> Result<Self, String> {
+        assert!(head_dim > 0 && u32::try_from(head_dim).is_ok());
         let options = CompileOptions::new();
         options.set_fast_math_enabled(false);
-        let library = device.new_library_with_source(SHADER_SOURCE, &options)?;
+        let source = SHADER_SOURCE.replace("__ATTENTION_HEAD_DIM__", &head_dim.to_string());
+        let library = device.new_library_with_source(&source, &options)?;
         let pipeline = |name: &str| -> Result<ComputePipelineState, String> {
             let function = library.get_function(name, None)?;
             device.new_compute_pipeline_state_with_function(&function)
@@ -412,9 +464,8 @@ impl MetalKernels {
             qk_rmsnorm_rope: pipeline("qk_rmsnorm_rope")?,
             qk_rmsnorm_rope_kv_append: pipeline("qk_rmsnorm_rope_kv_append")?,
             kv_append: pipeline("kv_append")?,
-            attention_scores: pipeline("attention_scores")?,
-            softmax: pipeline("softmax")?,
-            weighted_v: pipeline("weighted_v")?,
+            attention: pipeline("attention")?,
+            attention_head_dim: head_dim,
             silu_mul: pipeline("silu_mul")?,
             residual_add: pipeline("residual_add")?,
         })
@@ -657,86 +708,53 @@ impl MetalKernels {
         dispatch(encoder, &self.kv_append, count);
     }
 
-    /// Scores are [num_rows, num_q_heads, start_pos + num_rows], including the causal mask.
+    /// Fused f32 causal attention; output is [num_rows, num_q_heads, head_dim].
     /// K/V through start_pos + num_rows must have been appended before this dispatch.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_attention_scores(
+    pub fn encode_attention(
         &self,
         encoder: &ComputeCommandEncoderRef,
         queries: &BufferRef,
         cache: &MetalLayerCache,
-        scores: &BufferRef,
+        output: &BufferRef,
         num_rows: usize,
         start_pos: usize,
         num_q_heads: usize,
         head_dim: usize,
     ) {
         assert!(num_q_heads > 0 && head_dim > 0);
+        assert_eq!(head_dim, self.attention_head_dim);
         assert!(cache.kv_dim.is_multiple_of(head_dim));
         let cached_len = start_pos.checked_add(num_rows).unwrap();
         assert!(cached_len <= cache.capacity);
         let heads = num_rows.checked_mul(num_q_heads).unwrap();
-        check_buffer(queries, heads.checked_mul(head_dim).unwrap());
-        let count = heads.checked_mul(cached_len).unwrap();
-        check_buffer(scores, count);
-        encoder.set_compute_pipeline_state(&self.attention_scores);
+        let count = heads.checked_mul(head_dim).unwrap();
+        check_buffer(queries, count);
+        check_buffer(output, count);
+        if num_rows == 0 {
+            return;
+        }
+        // Four SIMD groups split the keys; only their maxima, sums and accumulators are shared.
+        assert_eq!(self.attention.thread_execution_width(), 32);
+        assert!(self.attention.max_total_threads_per_threadgroup() >= 128);
+        encoder.set_compute_pipeline_state(&self.attention);
         encoder.set_buffer(0, Some(queries), 0);
         encoder.set_buffer(1, Some(&cache.keys), 0);
-        encoder.set_buffer(2, Some(scores), 0);
-        set_u32(encoder, 3, num_q_heads);
-        set_u32(encoder, 4, cache.kv_dim / head_dim);
-        set_u32(encoder, 5, head_dim);
-        set_u32(encoder, 6, cached_len);
-        set_u32(encoder, 7, start_pos);
+        encoder.set_buffer(2, Some(&cache.values), 0);
+        encoder.set_buffer(3, Some(output), 0);
+        set_u32(encoder, 4, num_q_heads);
+        set_u32(encoder, 5, cache.kv_dim / head_dim);
+        set_u32(encoder, 6, start_pos);
         // Compute the CPU's sqrt once, then preserve its dot / scale expression in the shader.
-        set_f32(encoder, 8, (head_dim as f32).sqrt());
-        dispatch(encoder, &self.attention_scores, count);
-    }
-
-    /// In-place softmax of [num_rows, width]. Each row needs at least one finite score.
-    pub fn encode_softmax(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        scores: &BufferRef,
-        num_rows: usize,
-        width: usize,
-    ) {
-        assert!(width > 0);
-        check_buffer(scores, num_rows.checked_mul(width).unwrap());
-        encoder.set_compute_pipeline_state(&self.softmax);
-        encoder.set_buffer(0, Some(scores), 0);
-        set_u32(encoder, 1, width);
-        dispatch(encoder, &self.softmax, num_rows);
-    }
-
-    /// Reduce over cached positions in CPU order. Output is [num_rows, num_q_heads, head_dim].
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_weighted_v(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        scores: &BufferRef,
-        cache: &MetalLayerCache,
-        output: &BufferRef,
-        num_rows: usize,
-        cached_len: usize,
-        num_q_heads: usize,
-        head_dim: usize,
-    ) {
-        assert!(num_q_heads > 0 && head_dim > 0 && cached_len > 0);
-        assert!(cached_len <= cache.capacity && cache.kv_dim.is_multiple_of(head_dim));
-        let heads = num_rows.checked_mul(num_q_heads).unwrap();
-        check_buffer(scores, heads.checked_mul(cached_len).unwrap());
-        let count = heads.checked_mul(head_dim).unwrap();
-        check_buffer(output, count);
-        encoder.set_compute_pipeline_state(&self.weighted_v);
-        encoder.set_buffer(0, Some(scores), 0);
-        encoder.set_buffer(1, Some(&cache.values), 0);
-        encoder.set_buffer(2, Some(output), 0);
-        set_u32(encoder, 3, num_q_heads);
-        set_u32(encoder, 4, cache.kv_dim / head_dim);
-        set_u32(encoder, 5, head_dim);
-        set_u32(encoder, 6, cached_len);
-        dispatch(encoder, &self.weighted_v, count);
+        set_f32(encoder, 7, (head_dim as f32).sqrt());
+        encoder.set_threadgroup_memory_length(
+            0,
+            f32_bytes(head_dim.checked_add(2).unwrap().checked_mul(4).unwrap()),
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize::new(heads as u64, 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
     }
 
     pub fn encode_silu_mul(
@@ -800,7 +818,7 @@ fn set_f32(encoder: &ComputeCommandEncoderRef, index: u64, value: f32) {
     );
 }
 
-// Exact 1D grids; one thread owns each row/head, score, or output element.
+// Exact 1D grids for elementwise kernels.
 fn dispatch(encoder: &ComputeCommandEncoderRef, pipeline: &ComputePipelineStateRef, count: usize) {
     if count == 0 {
         return;
