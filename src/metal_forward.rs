@@ -40,7 +40,6 @@ pub(crate) struct MetalForward {
     final_norm: MetalNorm,
     hidden_dim: usize,
     num_q_heads: usize,
-    num_kv_heads: usize,
     head_dim: usize,
     q_dim: usize,
     kv_dim: usize,
@@ -141,7 +140,6 @@ impl MetalForward {
             final_norm: MetalNorm::new(matmul, final_norm),
             hidden_dim,
             num_q_heads,
-            num_kv_heads,
             head_dim,
             q_dim: num_q_heads * head_dim,
             kv_dim: num_kv_heads * head_dim,
@@ -297,47 +295,81 @@ impl MetalForward {
         assert!(cached_len <= activations.max_cached_len);
         let a = activations;
         let (blocks, _, _) = transformer.metal_parts();
-        for ((block, norms), cache) in blocks.iter().zip(&self.layers).zip(&state.caches) {
+        for (layer, ((block, norms), cache)) in blocks
+            .iter()
+            .zip(&self.layers)
+            .zip(&state.caches)
+            .enumerate()
+        {
             let (_, attention, _, ffn) = block.metal_parts();
             let [wq, wk, wv, wo] = attention.projection_weights();
             let [gate_proj, up_proj, down_proj] = ffn.projection_weights();
-            self.kernels.encode_rmsnorm_into(
-                encoder,
-                &a.hidden,
-                &norms.input.weight,
-                &a.normed,
-                rows,
-                self.hidden_dim,
-                norms.input.eps,
-            );
-            self.matmul
-                .encode_matmul(encoder, &a.normed, wq, &a.q, rows, self.q_dim, self.hidden_dim);
-            self.matmul
-                .encode_matmul(encoder, &a.normed, wk, &a.k, rows, self.kv_dim, self.hidden_dim);
-            self.matmul
-                .encode_matmul(encoder, &a.normed, wv, &a.v, rows, self.kv_dim, self.hidden_dim);
-            self.kernels.encode_qk_rmsnorm_rope(
+            // Later input norms are encoded with the preceding layer's residual add.
+            if layer == 0 {
+                self.kernels.encode_rmsnorm_into(
+                    encoder,
+                    &a.hidden,
+                    &norms.input.weight,
+                    &a.normed,
+                    rows,
+                    self.hidden_dim,
+                    norms.input.eps,
+                );
+            }
+            if rows != 1
+                || !self.matmul.encode_qkv_q8(
+                    encoder,
+                    &a.normed,
+                    [wq, wk, wv],
+                    [&a.q, &a.k, &a.v],
+                    self.q_dim,
+                    self.kv_dim,
+                    self.hidden_dim,
+                )
+            {
+                self.matmul.encode_matmul(
+                    encoder,
+                    &a.normed,
+                    wq,
+                    &a.q,
+                    rows,
+                    self.q_dim,
+                    self.hidden_dim,
+                );
+                self.matmul.encode_matmul(
+                    encoder,
+                    &a.normed,
+                    wk,
+                    &a.k,
+                    rows,
+                    self.kv_dim,
+                    self.hidden_dim,
+                );
+                self.matmul.encode_matmul(
+                    encoder,
+                    &a.normed,
+                    wv,
+                    &a.v,
+                    rows,
+                    self.kv_dim,
+                    self.hidden_dim,
+                );
+            }
+            self.kernels.encode_qk_rmsnorm_rope_kv_append(
                 encoder,
                 &a.q,
+                &a.k,
+                &a.v,
                 norms.q.as_ref().map(|norm| norm.weight.as_ref()),
+                norms.k.as_ref().map(|norm| norm.weight.as_ref()),
                 &state.rope,
+                cache,
                 rows,
                 self.num_q_heads,
                 start_pos,
                 norms.q.as_ref().map_or(0.0, |norm| norm.eps),
-            );
-            self.kernels.encode_qk_rmsnorm_rope(
-                encoder,
-                &a.k,
-                norms.k.as_ref().map(|norm| norm.weight.as_ref()),
-                &state.rope,
-                rows,
-                self.num_kv_heads,
-                start_pos,
                 norms.k.as_ref().map_or(0.0, |norm| norm.eps),
             );
-            self.kernels
-                .encode_kv_append(encoder, &a.k, &a.v, cache, start_pos, rows);
             self.kernels.encode_attention_scores(
                 encoder,
                 &a.q,
@@ -369,37 +401,53 @@ impl MetalForward {
                 self.hidden_dim,
                 self.q_dim,
             );
-            self.kernels
-                .encode_residual_add(encoder, &a.residual, &a.hidden, rows * self.hidden_dim);
-            self.kernels.encode_rmsnorm_into(
+            self.kernels.encode_residual_rmsnorm(
                 encoder,
                 &a.residual,
+                &a.hidden,
                 &norms.post_attn.weight,
                 &a.normed,
                 rows,
                 self.hidden_dim,
                 norms.post_attn.eps,
             );
-            self.matmul.encode_matmul(
-                encoder,
-                &a.normed,
-                gate_proj,
-                &a.gate,
-                rows,
-                self.intermediate_size,
-                self.hidden_dim,
-            );
-            self.matmul.encode_matmul(
-                encoder,
-                &a.normed,
-                up_proj,
-                &a.up,
-                rows,
-                self.intermediate_size,
-                self.hidden_dim,
-            );
-            self.kernels
-                .encode_silu_mul(encoder, &a.gate, &a.up, rows * self.intermediate_size);
+            if rows != 1
+                || !self.matmul.encode_gate_up_silu_q8(
+                    encoder,
+                    &a.normed,
+                    gate_proj,
+                    up_proj,
+                    &a.gate,
+                    &a.up,
+                    self.intermediate_size,
+                    self.hidden_dim,
+                )
+            {
+                self.matmul.encode_matmul(
+                    encoder,
+                    &a.normed,
+                    gate_proj,
+                    &a.gate,
+                    rows,
+                    self.intermediate_size,
+                    self.hidden_dim,
+                );
+                self.matmul.encode_matmul(
+                    encoder,
+                    &a.normed,
+                    up_proj,
+                    &a.up,
+                    rows,
+                    self.intermediate_size,
+                    self.hidden_dim,
+                );
+                self.kernels.encode_silu_mul(
+                    encoder,
+                    &a.gate,
+                    &a.up,
+                    rows * self.intermediate_size,
+                );
+            }
             self.matmul.encode_matmul(
                 encoder,
                 &a.gate,
@@ -409,8 +457,25 @@ impl MetalForward {
                 self.hidden_dim,
                 self.intermediate_size,
             );
-            self.kernels
-                .encode_residual_add(encoder, &a.hidden, &a.residual, rows * self.hidden_dim);
+            if let Some(next) = self.layers.get(layer + 1) {
+                self.kernels.encode_residual_rmsnorm(
+                    encoder,
+                    &a.hidden,
+                    &a.residual,
+                    &next.input.weight,
+                    &a.normed,
+                    rows,
+                    self.hidden_dim,
+                    next.input.eps,
+                );
+            } else {
+                self.kernels.encode_residual_add(
+                    encoder,
+                    &a.hidden,
+                    &a.residual,
+                    rows * self.hidden_dim,
+                );
+            }
         }
     }
 

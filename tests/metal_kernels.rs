@@ -318,6 +318,103 @@ fn qk_norm_rope_within_f32_error_bound_at_zero_and_nonzero_start() {
 }
 
 #[test]
+fn qk_norm_rope_kv_append_is_bit_identical_to_separate_dispatches() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 29;
+    let capacity = 8;
+    for head_dim in [2, 16, 34, HEAD_DIM, 256] {
+        let rope = MetalRopeTable::new(metal.device(), capacity, head_dim, THETA);
+        for (q_heads, kv_heads) in [(1, 1), (17, 3)] {
+            let kv_dim = kv_heads * head_dim;
+            let q_weight = metal.create_buffer(&random_values(head_dim, &mut seed));
+            let k_weight = metal.create_buffer(&random_values(head_dim, &mut seed));
+            for rows in [1, 3] {
+                for start_pos in [0, 3] {
+                    for (q_norm, k_norm) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let queries = random_values(rows * q_heads * head_dim, &mut seed);
+                        let keys = random_values(rows * kv_dim, &mut seed);
+                        let values = random_values(keys.len(), &mut seed);
+                        let q_ref = metal.create_buffer(&queries);
+                        let k_ref = metal.create_buffer(&keys);
+                        let q = metal.create_buffer(&queries);
+                        let k = metal.create_buffer(&keys);
+                        let v = metal.create_buffer(&values);
+                        let reference = MetalLayerCache::new(metal.device(), capacity, kv_dim);
+                        let cache = MetalLayerCache::new(metal.device(), capacity, kv_dim);
+                        let initial_k = random_values(capacity * kv_dim, &mut seed);
+                        let initial_v = random_values(capacity * kv_dim, &mut seed);
+                        for target in [&reference, &cache] {
+                            write(target.keys(), &initial_k);
+                            write(target.values(), &initial_v);
+                        }
+                        let q_norm = q_norm.then_some(q_weight.as_ref());
+                        let k_norm = k_norm.then_some(k_weight.as_ref());
+                        submit(&metal, |encoder| {
+                            kernels.encode_qk_rmsnorm_rope(
+                                encoder, &q_ref, q_norm, &rope, rows, q_heads, start_pos, EPS,
+                            );
+                            kernels.encode_qk_rmsnorm_rope(
+                                encoder,
+                                &k_ref,
+                                k_norm,
+                                &rope,
+                                rows,
+                                kv_heads,
+                                start_pos,
+                                3.0 * EPS,
+                            );
+                            kernels
+                                .encode_kv_append(encoder, &k_ref, &v, &reference, start_pos, rows);
+                        });
+                        submit(&metal, |encoder| {
+                            kernels.encode_qk_rmsnorm_rope_kv_append(
+                                encoder,
+                                &q,
+                                &k,
+                                &v,
+                                q_norm,
+                                k_norm,
+                                &rope,
+                                &cache,
+                                rows,
+                                q_heads,
+                                start_pos,
+                                EPS,
+                                3.0 * EPS,
+                            );
+                        });
+                        let name = format!(
+                            "Q/K RoPE KV head_dim={head_dim} heads={q_heads}/{kv_heads} rows={rows} start={start_pos}"
+                        );
+                        assert_bits(
+                            &name,
+                            &read(&q, queries.len()),
+                            &read(&q_ref, queries.len()),
+                        );
+                        assert_bits(&name, &read(&k, keys.len()), &read(&k_ref, keys.len()));
+                        assert_bits("Q/K RoPE V input", &read(&v, values.len()), &values);
+                        assert_bits(
+                            &name,
+                            &read(cache.keys(), initial_k.len()),
+                            &read(reference.keys(), initial_k.len()),
+                        );
+                        assert_bits(
+                            &name,
+                            &read(cache.values(), initial_v.len()),
+                            &read(reference.values(), initial_v.len()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn kv_append_matches_cpu_and_keeps_fixed_capacity() {
     let Some((metal, kernels)) = context() else {
         return;
@@ -477,6 +574,79 @@ fn silu_mul_matches_cpu_expression() {
 }
 
 #[test]
+fn gate_up_silu_q8_is_bit_identical_to_separate_dispatches() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 79;
+    for in_features in [32, 64, 96, 256, 288, 2048] {
+        for out_features in [1, 17, 2049] {
+            let input = random_values(in_features, &mut seed);
+            let gate_weights =
+                Weights::quantize_int8(&random_values(out_features * in_features, &mut seed), 32)
+                    .to_metal(&metal, in_features);
+            let up_weights =
+                Weights::quantize_int8(&random_values(out_features * in_features, &mut seed), 32)
+                    .to_metal(&metal, in_features);
+            let x = metal.create_buffer(&input);
+            let gate_ref = metal.create_scratch_buffer(out_features);
+            let up_ref = metal.create_scratch_buffer(out_features);
+            let gate = metal.create_buffer(&vec![0.125; out_features + 7]);
+            let up = metal.create_buffer(&vec![-0.5; out_features + 7]);
+            submit(&metal, |encoder| {
+                metal.encode_matmul(
+                    encoder,
+                    &x,
+                    &gate_weights,
+                    &gate_ref,
+                    1,
+                    out_features,
+                    in_features,
+                );
+                metal.encode_matmul(
+                    encoder,
+                    &x,
+                    &up_weights,
+                    &up_ref,
+                    1,
+                    out_features,
+                    in_features,
+                );
+                kernels.encode_silu_mul(encoder, &gate_ref, &up_ref, out_features);
+            });
+            submit(&metal, |encoder| {
+                assert!(metal.encode_gate_up_silu_q8(
+                    encoder,
+                    &x,
+                    &gate_weights,
+                    &up_weights,
+                    &gate,
+                    &up,
+                    out_features,
+                    in_features,
+                ));
+            });
+            let name = format!("gate/up SiLU Q8 in={in_features} out={out_features}");
+            let actual_gate = read(&gate, out_features + 7);
+            let actual_up = read(&up, out_features + 7);
+            assert_bits(
+                &name,
+                &actual_gate[..out_features],
+                &read(&gate_ref, out_features),
+            );
+            assert_bits(
+                &name,
+                &actual_up[..out_features],
+                &read(&up_ref, out_features),
+            );
+            assert_bits("SiLU gate tail", &actual_gate[out_features..], &[0.125; 7]);
+            assert_bits("SiLU up tail", &actual_up[out_features..], &[-0.5; 7]);
+            assert_bits("SiLU projection input", &read(&x, input.len()), &input);
+        }
+    }
+}
+
+#[test]
 fn residual_add_is_bit_identical_to_cpu() {
     let Some((metal, kernels)) = context() else {
         return;
@@ -491,6 +661,48 @@ fn residual_add_is_bit_identical_to_cpu() {
         kernels.encode_residual_add(encoder, &values, &r, input.len())
     });
     assert_bits("residual_add", &read(&values, input.len()), &expected);
+}
+
+#[test]
+fn residual_rmsnorm_is_bit_identical_to_separate_dispatches() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 89;
+    for width in [1, 17, HEAD_DIM, 255, 256, 257, 2049, 4096] {
+        for rows in [1, 3] {
+            let input = random_values(rows * width, &mut seed);
+            let residual = random_values(input.len(), &mut seed);
+            let weights = random_values(width, &mut seed);
+            let reference = metal.create_buffer(&input);
+            let values = metal.create_buffer(&input);
+            let r = metal.create_buffer(&residual);
+            let weight = metal.create_buffer(&weights);
+            let output = metal.create_buffer(&vec![0.125; input.len() + 7]);
+            submit(&metal, |encoder| {
+                kernels.encode_residual_add(encoder, &reference, &r, input.len());
+            });
+            let summed = read(&reference, input.len());
+            submit(&metal, |encoder| {
+                kernels.encode_rmsnorm(encoder, &reference, &weight, rows, width, EPS);
+            });
+            submit(&metal, |encoder| {
+                kernels.encode_residual_rmsnorm(
+                    encoder, &values, &r, &weight, &output, rows, width, EPS,
+                );
+            });
+            let name = format!("residual RMSNorm width={width} rows={rows}");
+            assert_bits(&name, &read(&values, input.len()), &summed);
+            let actual = read(&output, input.len() + 7);
+            assert_bits(
+                &name,
+                &actual[..input.len()],
+                &read(&reference, input.len()),
+            );
+            assert_bits("RMSNorm output tail", &actual[input.len()..], &[0.125; 7]);
+            assert_bits("RMSNorm residual input", &read(&r, input.len()), &residual);
+        }
+    }
 }
 
 #[test]
@@ -698,6 +910,53 @@ fn encode_matmul_variants_are_bit_identical_to_synchronous() {
             &read(&output, expected.len()),
             &expected,
         );
+    }
+}
+
+#[test]
+fn qkv_q8_is_bit_identical_to_separate_dispatches() {
+    let Some((metal, _)) = context() else {
+        return;
+    };
+    let mut seed = 107;
+    for in_features in [32, 64, 96, 288, 2048] {
+        for (q_dim, kv_dim) in [(1, 1), (17, 3), (257, 17), (2049, 17)] {
+            let input = random_values(in_features, &mut seed);
+            let widths = [q_dim, kv_dim, kv_dim];
+            let weights = widths.map(|width| {
+                Weights::quantize_int8(&random_values(width * in_features, &mut seed), 32)
+                    .to_metal(&metal, in_features)
+            });
+            let reference = widths.map(|width| metal.create_buffer(&vec![0.125; width + 7]));
+            let output = widths.map(|width| metal.create_buffer(&vec![0.125; width + 7]));
+            let x = metal.create_buffer(&input);
+            submit(&metal, |encoder| {
+                for ((weight, output), width) in weights.iter().zip(&reference).zip(widths) {
+                    metal.encode_matmul(encoder, &x, weight, output, 1, width, in_features);
+                }
+            });
+            submit(&metal, |encoder| {
+                assert!(metal.encode_qkv_q8(
+                    encoder,
+                    &x,
+                    [&weights[0], &weights[1], &weights[2]],
+                    [output[0].as_ref(), output[1].as_ref(), output[2].as_ref()],
+                    q_dim,
+                    kv_dim,
+                    in_features,
+                ));
+            });
+            for (index, ((actual, expected), width)) in
+                output.iter().zip(&reference).zip(widths).enumerate()
+            {
+                assert_bits(
+                    &format!("QKV Q8 in={in_features} q={q_dim} kv={kv_dim} projection={index}"),
+                    &read(actual, width + 7),
+                    &read(expected, width + 7),
+                );
+            }
+            assert_bits("QKV projection input", &read(&x, input.len()), &input);
+        }
     }
 }
 
