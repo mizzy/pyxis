@@ -15,15 +15,6 @@ using namespace metal;
 // Match Rust's separate multiply/add operations, including in the reductions and RoPE.
 #pragma clang fp contract(off)
 
-static inline float norm_factor(device const float* row, uint width, float eps) {
-    float sum = -0.0;
-    for (uint i = 0; i < width; ++i) {
-        sum += row[i] * row[i];
-    }
-    float mean_square = sum / float(width);
-    return 1.0 / precise::sqrt(mean_square + eps);
-}
-
 kernel void rmsnorm(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -70,24 +61,43 @@ kernel void qk_rmsnorm_rope(
     constant uint& start_pos [[buffer(5)]],
     constant float& eps [[buffer(6)]],
     constant uint& has_norm [[buffer(7)]],
-    uint head_index [[thread_position_in_grid]])
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
 {
+    uint head_index = group.x;
     device float* head = values + head_index * head_dim;
+    threadgroup float factor;
+    float value = head[lane];
     if (has_norm != 0) {
-        float factor = norm_factor(head, head_dim, eps);
-        for (uint i = 0; i < head_dim; ++i) {
-            head[i] *= factor * weight[i];
+        scratch[lane] = value * value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane == 0) {
+            // Preserve the CPU's sequential left-fold sum and factor arithmetic.
+            float sum = -0.0;
+            for (uint i = 0; i < head_dim; ++i) {
+                sum += scratch[i];
+            }
+            float mean_square = sum / float(head_dim);
+            factor = 1.0 / precise::sqrt(mean_square + eps);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        value = value * (factor * weight[lane]);
     }
+
+    // Reuse the squares storage; stage every value before any RoPE writes.
+    scratch[lane] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint half_dim = head_dim / 2;
     uint pos = start_pos + head_index / num_heads;
-    for (uint i = 0; i < half_dim; ++i) {
-        float2 cs = rope[pos * half_dim + i];
-        float x0 = head[i];
-        float x1 = head[i + half_dim];
-        head[i] = x0 * cs.x - x1 * cs.y;
-        head[i + half_dim] = x1 * cs.x + x0 * cs.y;
+    if (lane < half_dim) {
+        float2 cs = rope[pos * half_dim + lane];
+        float x0 = scratch[lane];
+        float x1 = scratch[lane + half_dim];
+        head[lane] = x0 * cs.x - x1 * cs.y;
+        head[lane + half_dim] = x1 * cs.x + x0 * cs.y;
     }
 }
 
@@ -381,23 +391,34 @@ impl MetalKernels {
         eps: f32,
     ) {
         assert!(num_heads > 0);
+        let head_dim = rope.head_dim;
+        assert!(head_dim.is_multiple_of(2));
+        assert!(head_dim as u64 <= self.qk_rmsnorm_rope.max_total_threads_per_threadgroup());
         assert!(start_pos.checked_add(num_rows).unwrap() <= rope.capacity);
         let head_count = num_rows.checked_mul(num_heads).unwrap();
-        check_buffer(values, head_count.checked_mul(rope.head_dim).unwrap());
+        check_buffer(values, head_count.checked_mul(head_dim).unwrap());
         if let Some(weight) = norm_weight {
-            check_buffer(weight, rope.head_dim);
+            check_buffer(weight, head_dim);
         }
+        if head_count == 0 {
+            return;
+        }
+        let scratch_bytes = f32_bytes(head_dim).div_ceil(16) * 16;
         encoder.set_compute_pipeline_state(&self.qk_rmsnorm_rope);
         encoder.set_buffer(0, Some(values), 0);
         // Bind a valid buffer even when normalization is disabled; the shader never reads it.
         encoder.set_buffer(1, Some(norm_weight.unwrap_or(values)), 0);
         encoder.set_buffer(2, Some(&rope.buffer), 0);
-        set_u32(encoder, 3, rope.head_dim);
+        set_u32(encoder, 3, head_dim);
         set_u32(encoder, 4, num_heads);
         set_u32(encoder, 5, start_pos);
         set_f32(encoder, 6, eps);
         set_u32(encoder, 7, usize::from(norm_weight.is_some()));
-        dispatch(encoder, &self.qk_rmsnorm_rope, head_count);
+        encoder.set_threadgroup_memory_length(0, scratch_bytes);
+        encoder.dispatch_thread_groups(
+            MTLSize::new(head_count as u64, 1, 1),
+            MTLSize::new(head_dim as u64, 1, 1),
+        );
     }
 
     pub fn encode_kv_append(

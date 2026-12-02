@@ -243,11 +243,10 @@ fn qk_norm_rope_matches_cpu_at_zero_and_nonzero_start() {
                         EPS,
                     )
                 });
-                assert_close(
+                assert_bits(
                     &format!("Q/K norm+RoPE heads={num_heads} start={start_pos} norm={normalize}"),
                     &read(&values, input.len()),
                     &expected,
-                    3e-6,
                 );
             }
         }
