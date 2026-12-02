@@ -95,3 +95,34 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
     }
 }
 
+/// The Q8 output head rests on this: the CPU reference's F32 head (the dequantized tied
+/// `token_embd.weight`, Q8_0 in the GGUF) holds exactly q * d for every weight, so the Metal Q8
+/// head computes with the same weight values and differs only in the order of operations.
+#[test]
+#[ignore = "reads the 1.7B GGUF's 311M-entry embedding table: run with --ignored"]
+fn tied_head_f32_weights_are_exact_q8_products() {
+    let path = Path::new(GGUF_PATH);
+    assert!(path.exists(), "{GGUF_PATH} not found");
+    let gguf = pyxis::gguf::GgufFile::parse(path).expect("parse GGUF");
+    let f32_values = gguf.tensor_f32("token_embd.weight").expect("F32 embedding");
+    let pyxis::weights::Weights::Int8 {
+        data,
+        scales,
+        block_size,
+        ..
+    } = gguf.tensor_weights("token_embd.weight").expect("Q8 embedding")
+    else {
+        panic!("token_embd.weight is not Q8_0");
+    };
+    assert_eq!(block_size, 32);
+    assert_eq!(f32_values.len(), data.len());
+    for (index, (&value, &q)) in f32_values.iter().zip(&data).enumerate() {
+        // An 8-bit q times an f16 scale needs at most 8 + 11 significand bits: exact in f32.
+        let exact = q as f64 * scales[index / block_size] as f64;
+        assert_eq!(value as f64, exact, "weight {index} is not exactly q * d");
+    }
+    eprintln!(
+        "all {} tied-head weights equal q * d exactly",
+        f32_values.len()
+    );
+}
