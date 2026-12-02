@@ -53,7 +53,7 @@ cargo clippy -- -D warnings
 
 ## Target Model
 
-Qwen3-1.7B (24 transformer layers, 2048 hidden dimensions, ~151K
+Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
 vocabulary). The model files are:
 
 ```
@@ -67,15 +67,15 @@ model.gguf             # weights (GGUF format, alternative)
 
 ```
 model.embed_tokens.weight                      # embedding table [151936, 2048]
-model.layers.{0..23}.self_attn.q_proj.weight   # Wq per layer
-model.layers.{0..23}.self_attn.k_proj.weight   # Wk per layer
-model.layers.{0..23}.self_attn.v_proj.weight   # Wv per layer
-model.layers.{0..23}.self_attn.o_proj.weight   # output projection per layer
-model.layers.{0..23}.mlp.gate_proj.weight      # FFN gate
-model.layers.{0..23}.mlp.up_proj.weight        # FFN up
-model.layers.{0..23}.mlp.down_proj.weight      # FFN down
-model.layers.{0..23}.input_layernorm.weight    # RMSNorm before attention
-model.layers.{0..23}.post_attention_layernorm.weight  # RMSNorm before FFN
+model.layers.{0..27}.self_attn.q_proj.weight   # Wq per layer
+model.layers.{0..27}.self_attn.k_proj.weight   # Wk per layer
+model.layers.{0..27}.self_attn.v_proj.weight   # Wv per layer
+model.layers.{0..27}.self_attn.o_proj.weight   # output projection per layer
+model.layers.{0..27}.mlp.gate_proj.weight      # FFN gate
+model.layers.{0..27}.mlp.up_proj.weight        # FFN up
+model.layers.{0..27}.mlp.down_proj.weight      # FFN down
+model.layers.{0..27}.input_layernorm.weight    # RMSNorm before attention
+model.layers.{0..27}.post_attention_layernorm.weight  # RMSNorm before FFN
 model.norm.weight                              # final RMSNorm
 lm_head.weight                                 # output head (may be tied to embed_tokens)
 ```
