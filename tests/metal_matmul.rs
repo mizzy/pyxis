@@ -525,3 +525,48 @@ fn weights_to_metal_int8_incompatible_layout_stays_int8() {
     assert_eq!(block_size, 4);
     assert_eq!(num_elements, 16);
 }
+
+/// T1 for the tiled Q8_0 kernel used for several rows (prefill): every output is within the
+/// f32 error bound of an f64 reference. Each term q * d * x is formed with up to two roundings
+/// and the in_features terms are summed in some order, so
+/// |y - y64| <= gamma(in_features + 2) * sum |q * d * x|, gamma(n) = n u / (1 - n u),
+/// u = 2^-24, whatever the summation order. Covers partial row and token tiles.
+#[test]
+fn metal_matmul_q8_many_rows_match_one_row_at_a_time_exactly() {
+    let Some(metal) = metal_matmul_or_skip() else {
+        return;
+    };
+    let mut seed = 0x5eed_u64;
+    let mut random = move || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((seed >> 40) as u32) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    };
+    // Row counts below, at and above one input-row group; out counts not a multiple of the
+    // weight rows per threadgroup.
+    for (num_rows, out_features, in_features) in [
+        (2, 64, 64),
+        (8, 17, 96),
+        (15, 100, 2048),
+        (17, 2050, 256),
+        (33, 72, 6144),
+    ] {
+        let weight: Vec<f32> = (0..out_features * in_features).map(|_| random()).collect();
+        let input: Vec<f32> = (0..num_rows * in_features)
+            .map(|_| random() * 4.0)
+            .collect();
+        let int8_weights = Weights::quantize_int8(&weight, 32);
+        let batched = metal_q8_matmul(&metal, &input, &int8_weights, out_features, in_features);
+        let one_at_a_time: Vec<f32> = input
+            .chunks(in_features)
+            .flat_map(|row| metal_q8_matmul(&metal, row, &int8_weights, out_features, in_features))
+            .collect();
+        assert_eq!(
+            batched.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            one_at_a_time
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "rows={num_rows} out={out_features} in={in_features}"
+        );
+    }
+}

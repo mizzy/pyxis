@@ -256,8 +256,83 @@ kernel void matmul_q8(
         threads_per_row = THREADS_PER_ROW,
         simd_width = SIMD_WIDTH,
         input_tile_elements = INPUT_TILE_ELEMENTS,
-    )
+    ) + Q8_ROWS_SOURCE
 }
+
+/// Q8_0 product for several input rows (prefill), appended to the mat-vec source.
+const Q8_ROWS_SOURCE: &str = r#"
+// Same lane split and summation order as matmul_q8 (block_size 32, more than one block per
+// row), so every output is computed exactly as matmul_q8 computes it. Each SIMD group owns
+// WEIGHT_ROWS_PER_SIMD weight rows and up to INPUT_ROWS_PER_GROUP input rows: a weight value
+// is loaded once per INPUT_ROWS_PER_GROUP input rows, and an input value once per
+// WEIGHT_ROWS_PER_SIMD weight rows, instead of once per output.
+constant uint WEIGHT_ROWS_PER_SIMD = 2;
+constant uint INPUT_ROWS_PER_GROUP = 8;
+
+kernel void matmul_q8_rows(
+    device const float* input [[buffer(0)]],
+    device const char* weight [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_features [[buffer(3)]],
+    constant uint& out_features [[buffer(4)]],
+    device const float* scales [[buffer(5)]],
+    constant uint& num_rows [[buffer(6)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
+{
+    uint row0 = (gid.y * SIMD_GROUPS_PER_ROW + simd_group) * WEIGHT_ROWS_PER_SIMD;
+    if (row0 >= out_features) return;
+    uint weight_rows = min(WEIGHT_ROWS_PER_SIMD, out_features - row0);
+    uint first = gid.z * INPUT_ROWS_PER_GROUP;
+    uint input_rows = min(INPUT_ROWS_PER_GROUP, num_rows - first);
+    uint blocks_per_row = in_features / 32;
+
+    float sums[WEIGHT_ROWS_PER_SIMD][INPUT_ROWS_PER_GROUP];
+    for (uint w = 0; w < WEIGHT_ROWS_PER_SIMD; ++w) {
+        for (uint r = 0; r < INPUT_ROWS_PER_GROUP; ++r) {
+            sums[w][r] = 0.0;
+        }
+    }
+    uint lane_block = simd_lane / 4;
+    uint lane_off = (simd_lane % 4) * 8;
+    uint blocks_per_iter = SIMD_WIDTH / 4;
+    for (uint ib = lane_block; ib < blocks_per_row; ib += blocks_per_iter) {
+        uint base = ib * 32 + lane_off;
+        float4 w0[WEIGHT_ROWS_PER_SIMD];
+        float4 w1[WEIGHT_ROWS_PER_SIMD];
+        float scale[WEIGHT_ROWS_PER_SIMD];
+        for (uint w = 0; w < WEIGHT_ROWS_PER_SIMD; ++w) {
+            uint row = row0 + min(w, weight_rows - 1);
+            scale[w] = scales[row * blocks_per_row + ib];
+            w0[w] = float4(load_char4(weight, row * in_features + base));
+            w1[w] = float4(load_char4(weight, row * in_features + base + 4));
+        }
+        for (uint r = 0; r < INPUT_ROWS_PER_GROUP; ++r) {
+            if (r < input_rows) {
+                uint input_start = (first + r) * in_features;
+                float4 in0 = load_float4(input + input_start + base, 0);
+                float4 in1 = load_float4(input + input_start + base, 4);
+                for (uint w = 0; w < WEIGHT_ROWS_PER_SIMD; ++w) {
+                    sums[w][r] += (dot(in0, w0[w]) + dot(in1, w1[w])) * scale[w];
+                }
+            }
+        }
+    }
+
+    for (uint w = 0; w < weight_rows; ++w) {
+        for (uint r = 0; r < input_rows; ++r) {
+            float sum = simd_sum(sums[w][r]);
+            if (simd_lane == 0) {
+                output[(first + r) * out_features + row0 + w] = sum;
+            }
+        }
+    }
+}
+"#;
+/// matmul_q8_rows tile; must match WEIGHT_ROWS_PER_SIMD and INPUT_ROWS_PER_GROUP in the shader.
+const Q8_WEIGHT_ROWS_PER_SIMD: u64 = 2;
+const Q8_INPUT_ROWS_PER_GROUP: u64 = 8;
 
 #[derive(Clone, Copy)]
 struct MatmulShape {
@@ -280,6 +355,7 @@ pub struct MetalMatmul {
     pipeline_f32: ComputePipelineState,
     pipeline_bf16: ComputePipelineState,
     pipeline_q8: ComputePipelineState,
+    pipeline_q8_rows: ComputePipelineState,
 }
 
 impl MetalMatmul {
@@ -305,6 +381,10 @@ impl MetalMatmul {
         if pipeline_q8.thread_execution_width() != SIMD_WIDTH {
             return None;
         }
+        let function_q8_rows = library.get_function("matmul_q8_rows", None).ok()?;
+        let pipeline_q8_rows = device
+            .new_compute_pipeline_state_with_function(&function_q8_rows)
+            .ok()?;
 
         Some(Self {
             device,
@@ -312,6 +392,7 @@ impl MetalMatmul {
             pipeline_f32,
             pipeline_bf16,
             pipeline_q8,
+            pipeline_q8_rows,
         })
     }
 
@@ -590,6 +671,49 @@ impl MetalMatmul {
             u32::try_from(in_features).expect("in_features exceeds Metal shader uint range");
         let out_features_u32 =
             u32::try_from(out_features).expect("out_features exceeds Metal shader uint range");
+
+        // Several rows of Q8_0 (GGUF block size 32): read each weight row once per
+        // Q8_INPUT_ROWS_PER_GROUP input rows, with the same arithmetic as the mat-vec kernel.
+        if let KernelKind::Q8 {
+            scales,
+            block_size: 32,
+        } = kind
+            && num_rows > 1
+            && in_features > 32
+        {
+            let num_rows_u32 =
+                u32::try_from(num_rows).expect("num_rows exceeds Metal shader uint range");
+            encoder.set_compute_pipeline_state(&self.pipeline_q8_rows);
+            encoder.set_buffer(0, Some(input), 0);
+            encoder.set_buffer(1, Some(weight), 0);
+            encoder.set_buffer(2, Some(output), 0);
+            for (index, value) in [
+                (3, &in_features_u32),
+                (4, &out_features_u32),
+                (6, &num_rows_u32),
+            ] {
+                encoder.set_bytes(
+                    index,
+                    mem::size_of::<u32>() as u64,
+                    value as *const u32 as *const c_void,
+                );
+            }
+            encoder.set_buffer(5, Some(scales), 0);
+            assert!(
+                self.pipeline_q8_rows.max_total_threads_per_threadgroup() >= THREADS_PER_ROW,
+                "Metal device does not support {THREADS_PER_ROW} threads per threadgroup"
+            );
+            encoder.dispatch_threads(
+                MTLSize::new(
+                    THREADS_PER_ROW,
+                    (out_features as u64)
+                        .div_ceil(SIMD_GROUPS_PER_THREADGROUP * Q8_WEIGHT_ROWS_PER_SIMD),
+                    (num_rows as u64).div_ceil(Q8_INPUT_ROWS_PER_GROUP),
+                ),
+                MTLSize::new(THREADS_PER_ROW, 1, 1),
+            );
+            return;
+        }
 
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(input), 0);
