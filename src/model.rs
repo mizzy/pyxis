@@ -261,24 +261,6 @@ impl Model {
         KvCache::new(self.num_layers, self.kv_dim)
     }
 
-    fn new_decode_cache(
-        &self,
-        cache: KvCache,
-        prompt_len: usize,
-        max_tokens: usize,
-    ) -> DecodeCache {
-        #[cfg(target_os = "macos")]
-        if let Some(forward) = &self.metal_forward {
-            let capacity = prompt_len
-                .checked_add(max_tokens)
-                .expect("Metal decode capacity overflow: prompt length + max tokens");
-            return DecodeCache::Metal(forward.new_state(&cache, prompt_len, capacity));
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (prompt_len, max_tokens);
-        DecodeCache::Cpu(cache)
-    }
-
     fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
         let embedding = self.embedding.lookup(token_id as usize);
         match cache {
@@ -307,9 +289,20 @@ impl Model {
         for token_id in token_ids {
             x.extend_from_slice(self.embedding.lookup(*token_id as usize));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(forward) = &self.metal_forward {
+            let capacity = seq_len
+                .checked_add(max_tokens)
+                .expect("Metal decode capacity overflow: prompt length + max tokens");
+            let (state, logits) =
+                forward.prefill(&self.transformer, &self.output_head, &x, capacity);
+            return (DecodeCache::Metal(state), logits);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = max_tokens;
         let mut kv_cache = self.new_kv_cache();
         self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
-        let decode_cache = self.new_decode_cache(kv_cache, seq_len, max_tokens);
+        let decode_cache = DecodeCache::Cpu(kv_cache);
         let last_start = (seq_len - 1) * self.hidden_dim;
         let logits = self
             .output_head
