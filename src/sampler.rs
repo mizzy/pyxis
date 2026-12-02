@@ -52,16 +52,31 @@ impl Sampler {
             *prob /= sum;
         }
 
-        probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-        let mut cumulative = 0.0;
+        // Index order preserves ties from the original stable probability sort.
+        let compare = |a: &(usize, f32), b: &(usize, f32)| {
+            b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
+        };
+        let mut k = 64.min(probs.len());
         let mut cutoff_idx = probs.len();
-        for (idx, (_, prob)) in probs.iter().enumerate() {
-            cumulative += prob;
-            if cumulative >= self.top_p {
-                cutoff_idx = idx + 1;
+        loop {
+            if k < probs.len() {
+                probs.select_nth_unstable_by(k, compare);
+            }
+            probs[..k].sort_unstable_by(compare);
+
+            // Restart the sum to preserve the original addition order.
+            let mut cumulative = 0.0;
+            for (idx, (_, prob)) in probs[..k].iter().enumerate() {
+                cumulative += prob;
+                if cumulative >= self.top_p {
+                    cutoff_idx = idx + 1;
+                    break;
+                }
+            }
+            if cutoff_idx <= k {
                 break;
             }
+            k = (k * 2).min(probs.len());
         }
 
         let filtered = &probs[..cutoff_idx];
@@ -113,6 +128,69 @@ fn xorshift64(mut state: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Sampler {
+        fn reference_apply_top_p_and_sample(&self, logits: &mut [f32]) -> usize {
+            assert!(!logits.is_empty());
+
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs = logits
+                .iter()
+                .enumerate()
+                .map(|(idx, &logit)| (idx, (logit - max).exp()))
+                .collect::<Vec<_>>();
+            let sum = probs.iter().map(|(_, prob)| prob).sum::<f32>();
+
+            for (_, prob) in &mut probs {
+                *prob /= sum;
+            }
+
+            probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+            let mut cumulative = 0.0;
+            let mut cutoff_idx = probs.len();
+            for (idx, (_, prob)) in probs.iter().enumerate() {
+                cumulative += prob;
+                if cumulative >= self.top_p {
+                    cutoff_idx = idx + 1;
+                    break;
+                }
+            }
+
+            let filtered = &probs[..cutoff_idx];
+            let filtered_sum = filtered.iter().map(|(_, prob)| prob).sum::<f32>();
+            let threshold = self.next_random_f32() * filtered_sum;
+
+            let mut acc = 0.0;
+            for &(token_idx, prob) in filtered {
+                acc += prob;
+                if acc >= threshold {
+                    return token_idx;
+                }
+            }
+
+            filtered.last().unwrap().0
+        }
+    }
+
+    fn assert_matches_reference(logits: &[f32], top_p: f32, seed: u64) {
+        let sampler = Sampler::new(1.0, top_p, 1.0);
+        let reference = Sampler::new(1.0, top_p, 1.0);
+        sampler.rng_state.set(seed);
+        reference.rng_state.set(seed);
+        let mut actual_logits = logits.to_vec();
+        let mut reference_logits = logits.to_vec();
+
+        for draw in 0..20 {
+            assert_eq!(
+                sampler.apply_top_p_and_sample(&mut actual_logits),
+                reference.reference_apply_top_p_and_sample(&mut reference_logits),
+                "len={}, top_p={top_p}, seed={seed}, draw={draw}",
+                logits.len()
+            );
+            assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+        }
+    }
 
     #[test]
     fn no_penalty_leaves_logits_unchanged() {
@@ -218,5 +296,114 @@ mod tests {
         let token_id = sampler.sample(&mut logits, &[1]);
 
         assert!(token_id < logits.len());
+    }
+
+    #[test]
+    fn top_p_matches_stable_sort_for_random_logits() {
+        let mut state = 123456789_u64;
+        for len in [1, 2, 7, 1000, 151936] {
+            for case in 0..8 {
+                let scale = [1.0, 8.0, 32.0, 128.0][case % 4];
+                let logits = (0..len)
+                    .map(|_| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let uniform = (state >> 40) as f32 / (1_u32 << 24) as f32;
+                        (2.0 * uniform - 1.0) * scale
+                    })
+                    .collect::<Vec<_>>();
+
+                for top_p in [0.0, 0.1, 0.5, 0.9, 0.999, 1.0] {
+                    assert_matches_reference(&logits, top_p, case as u64 + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_p_matches_stable_sort_with_ties() {
+        for len in [1, 2, 7, 63, 64, 65, 127, 128, 129, 1000, 151936] {
+            let all_equal = vec![0.0; len];
+            let quantized = (0..len)
+                .map(|idx| (idx * 37 % 5) as f32 - 2.0)
+                .collect::<Vec<_>>();
+            let sparse = (0..len)
+                .map(|idx| if idx % 71 == 0 { 0.0 } else { -128.0 })
+                .collect::<Vec<_>>();
+
+            for logits in [&all_equal, &quantized, &sparse] {
+                for top_p in [0.0, 0.1, 0.5, 0.9, 0.999, 1.0] {
+                    assert_matches_reference(logits, top_p, DEFAULT_RNG_SEED);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_p_one_matches_stable_sort_when_cumulative_rounds_below_one() {
+        let logits = vec![0.0; 1000];
+        let prob = 1.0 / logits.len() as f32;
+        let cumulative = logits.iter().fold(0.0_f32, |acc, _| acc + prob);
+        assert!(cumulative < 1.0);
+
+        assert_matches_reference(&logits, 1.0, DEFAULT_RNG_SEED);
+    }
+
+    #[test]
+    fn top_p_matches_stable_sort_for_extreme_values_and_rng_states() {
+        for logits in [
+            vec![f32::MIN, 0.0, f32::MAX, f32::NEG_INFINITY],
+            vec![f32::MAX, f32::MAX, f32::MIN, f32::NEG_INFINITY],
+            vec![0.0, -104.0, f32::NEG_INFINITY],
+            vec![-0.0, 0.0, -0.0, 0.0],
+        ] {
+            for top_p in [
+                f32::NEG_INFINITY,
+                -1.0,
+                0.0,
+                0.1,
+                0.5,
+                0.9,
+                0.999,
+                1.0,
+                1.1,
+                f32::INFINITY,
+                f32::NAN,
+            ] {
+                for seed in [0, 1, DEFAULT_RNG_SEED, u64::MAX] {
+                    assert_matches_reference(&logits, top_p, seed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_p_preserves_nan_and_empty_input_behavior() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut nan_at_end = vec![0.0; 65];
+        nan_at_end[64] = f32::NAN;
+        for mut logits in [
+            vec![],
+            vec![f32::NAN],
+            vec![f32::INFINITY],
+            vec![f32::NEG_INFINITY],
+            vec![f32::NAN, 0.0],
+            vec![f32::INFINITY, 0.0],
+            vec![f32::NEG_INFINITY; 2],
+            nan_at_end,
+        ] {
+            let sampler = Sampler::new(1.0, 1.0, 1.0);
+            let reference = Sampler::new(1.0, 1.0, 1.0);
+            let mut reference_logits = logits.clone();
+            let actual = catch_unwind(AssertUnwindSafe(|| {
+                sampler.apply_top_p_and_sample(&mut logits)
+            }));
+            let expected = catch_unwind(AssertUnwindSafe(|| {
+                reference.reference_apply_top_p_and_sample(&mut reference_logits)
+            }));
+
+            assert_eq!(actual.ok(), expected.ok(), "logits={logits:?}");
+            assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+        }
     }
 }
