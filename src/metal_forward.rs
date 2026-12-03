@@ -201,24 +201,27 @@ impl MetalForward {
         write_shared(&prompt.hidden, embeddings);
         let last_row_bytes = mem::size_of_val(&embeddings[..self.hidden_dim]) as u64;
 
-        let logits = self.run(|commands| {
-            let encoder = commands.new_compute_command_encoder();
-            self.encode_layers(encoder, transformer, &prompt, &state, rows, 0);
-            encoder.end_encoding();
-            // Only the last position's hidden state feeds the output head.
-            let blit = commands.new_blit_command_encoder();
-            blit.copy_from_buffer(
-                &prompt.hidden,
-                (rows - 1) as u64 * last_row_bytes,
-                &state.activations.hidden,
-                0,
-                last_row_bytes,
-            );
-            blit.end_encoding();
-            let encoder = commands.new_compute_command_encoder();
-            self.encode_output_head(encoder, output_head, &state);
-            encoder.end_encoding();
-        }, &state);
+        let logits = self.run(
+            |commands| {
+                let encoder = commands.new_compute_command_encoder();
+                self.encode_layers(encoder, transformer, &prompt, &state, rows, 0);
+                encoder.end_encoding();
+                // Only the last position's hidden state feeds the output head.
+                let blit = commands.new_blit_command_encoder();
+                blit.copy_from_buffer(
+                    &prompt.hidden,
+                    (rows - 1) as u64 * last_row_bytes,
+                    &state.activations.hidden,
+                    0,
+                    last_row_bytes,
+                );
+                blit.end_encoding();
+                let encoder = commands.new_compute_command_encoder();
+                self.encode_output_head(encoder, output_head, &state);
+                encoder.end_encoding();
+            },
+            &state,
+        );
         state.len = rows;
         (state, logits)
     }
@@ -239,13 +242,23 @@ impl MetalForward {
         assert_eq!(embedding.len(), self.hidden_dim);
         // The previous call waited for completion; no GPU work can still access hidden.
         write_shared(&state.activations.hidden, embedding);
-        let logits = self.run(|commands| {
-            // Default serial dispatch, tracked resources, and retained buffer references.
-            let encoder = commands.new_compute_command_encoder();
-            self.encode_layers(encoder, transformer, &state.activations, state, 1, state.len);
-            self.encode_output_head(encoder, output_head, state);
-            encoder.end_encoding();
-        }, state);
+        let logits = self.run(
+            |commands| {
+                // Default serial dispatch, tracked resources, and retained buffer references.
+                let encoder = commands.new_compute_command_encoder();
+                self.encode_layers(
+                    encoder,
+                    transformer,
+                    &state.activations,
+                    state,
+                    1,
+                    state.len,
+                );
+                self.encode_output_head(encoder, output_head, state);
+                encoder.end_encoding();
+            },
+            state,
+        );
         state.len += 1;
         logits
     }
@@ -501,8 +514,8 @@ fn write_shared(buffer: &BufferRef, values: &[f32]) {
 mod tests {
     use super::*;
     use crate::attention::Attention;
-    use crate::kv_cache::KvCache;
     use crate::ffn::Ffn;
+    use crate::kv_cache::KvCache;
     use crate::transformer::TransformerBlock;
     use crate::weights::Weights;
 
@@ -628,8 +641,10 @@ mod tests {
         assert!(max_abs <= 1e-5, "prefill logits differ by {max_abs}");
         for (layer, (gpu, cpu)) in state.caches.iter().zip(cache.layers()).enumerate() {
             let keys = max_abs_difference(shared_prefix(gpu.keys(), cpu.keys().len()), cpu.keys());
-            let values =
-                max_abs_difference(shared_prefix(gpu.values(), cpu.values().len()), cpu.values());
+            let values = max_abs_difference(
+                shared_prefix(gpu.values(), cpu.values().len()),
+                cpu.values(),
+            );
             eprintln!("layer {layer} KV vs per-op: keys {keys:.9e}, values {values:.9e}");
             assert!(keys <= 1e-5 && values <= 1e-5);
         }

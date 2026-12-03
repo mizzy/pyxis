@@ -162,10 +162,8 @@ fn attention_f64(
             }
             let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let minimum = scores.iter().copied().fold(f64::INFINITY, f64::min);
-            let probabilities: Vec<_> = scores
-                .iter()
-                .map(|score| (score - maximum).exp())
-                .collect();
+            let probabilities: Vec<_> =
+                scores.iter().map(|score| (score - maximum).exp()).collect();
             let sum: f64 = probabilities.iter().sum();
 
             // First order: B_d = sum_j p_j*|v_jd| * [2E + gamma(4t+4) + (2R+32t)u].
@@ -301,8 +299,7 @@ fn qk_norm_rope_within_f32_error_bound_at_zero_and_nonzero_start() {
                         reference[base + i] = x0 * c - x1 * sn;
                         reference[base + i + half] = x1 * c + x0 * sn;
                         bound[base + i] = magnitude * (input_error + 2.0 * UNIT_ROUNDOFF);
-                        bound[base + i + half] =
-                            magnitude_2 * (input_error + 2.0 * UNIT_ROUNDOFF);
+                        bound[base + i + half] = magnitude_2 * (input_error + 2.0 * UNIT_ROUNDOFF);
                     }
                 }
                 let values = metal.create_buffer(&input);
@@ -495,8 +492,11 @@ fn attention_within_f32_error_bound_for_gqa_and_causal_mask() {
                 for pos in 0..rows {
                     for q_head in 0..Q_HEADS {
                         let q_start = pos * Q_DIM + q_head * HEAD_DIM;
-                        queries[q_start..q_start + HEAD_DIM]
-                            .fill(if q_head % 2 == 0 { 1.0 } else { -1.0 });
+                        queries[q_start..q_start + HEAD_DIM].fill(if q_head % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        });
                     }
                 }
                 for key_pos in 0..cached_len {

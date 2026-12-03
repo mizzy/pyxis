@@ -751,10 +751,7 @@ impl MetalKernels {
             0,
             f32_bytes(head_dim.checked_add(2).unwrap().checked_mul(4).unwrap()),
         );
-        encoder.dispatch_thread_groups(
-            MTLSize::new(heads as u64, 1, 1),
-            MTLSize::new(128, 1, 1),
-        );
+        encoder.dispatch_thread_groups(MTLSize::new(heads as u64, 1, 1), MTLSize::new(128, 1, 1));
     }
 
     pub fn encode_silu_mul(
