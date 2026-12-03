@@ -429,6 +429,150 @@ kernel void matmul_q8_rows(
 const Q8_WEIGHT_ROWS_PER_SIMD: u64 = 2;
 const Q8_INPUT_ROWS_PER_GROUP: u64 = 8;
 
+// Keep these dimensions in sync with Q8_MM_SOURCE.
+const Q8_MM_INPUT_ROWS: usize = 16;
+const Q8_MM_K: usize = 64;
+const Q8_MM_SIMD_GROUPS: usize = 8;
+const Q8_MM_WEIGHT_TILES: usize = 4;
+const Q8_MM_SHARED_BYTES: u64 =
+    (Q8_MM_SIMD_GROUPS * Q8_MM_WEIGHT_TILES * Q8_MM_INPUT_ROWS * 8 * mem::size_of::<f32>()) as u64;
+// M4 Max measurements: Rows ties/wins at 4 rows; Mm wins at 8 rows for
+// (out, in) = (2048, 2048) and (6144, 2048).
+const Q8_MM_MIN_ROWS: usize = 8;
+
+const Q8_MM_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint MM_K = 64;
+constant uint MM_INPUT_TILES = 2;
+constant uint MM_NSG = 8;
+constant uint MM_NT = 4;
+
+// Coordinates of the first of the two elements owned by a matrix lane.
+// The placement test verifies this hardware layout independently with simdgroup_store.
+static inline uint2 q8_mm_lane_coords(uint lane) {
+    return uint2(((lane / 4) & 4) + ((lane / 2) % 4),
+                 ((lane / 4) & 2) * 2 + (lane % 2) * 2);
+}
+
+// A threadgroup covers 32 weight rows and 16 tokens. Its eight SIMD groups split K;
+// operands go straight from device buffers into f32 registers, without barriers
+// in the main loop. Only the final partial-sum reduction uses threadgroup memory.
+// Metal ignores plain #pragma unroll; full unrolling keeps the matrix arrays in registers.
+kernel void matmul_q8_mm(
+    device const float* input [[buffer(0)]],
+    device const char* weight [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_features [[buffer(3)]],
+    constant uint& out_features [[buffer(4)]],
+    device const float* scales [[buffer(5)]],
+    constant uint& num_rows [[buffer(6)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
+{
+    #pragma METAL fp math_mode(safe)
+    #pragma clang fp contract(off)
+    uint row0 = gid.x * MM_NT * 8;
+    uint token0 = gid.y * MM_INPUT_TILES * 8;
+    uint2 coord = q8_mm_lane_coords(lane);
+    uint blocks_per_row = in_features / 32;
+    simdgroup_float8x8 acc[MM_NT][MM_INPUT_TILES];
+    #pragma clang loop unroll(full)
+    for (uint w = 0; w < MM_NT; ++w) {
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < MM_INPUT_TILES; ++t) {
+            acc[w][t] = simdgroup_float8x8(0.0);
+        }
+    }
+    for (uint chunk = simd_group; chunk < in_features / MM_K; chunk += MM_NSG) {
+        uint k0 = chunk * MM_K;
+        // Within a 64-wide chunk use K = 8*j + step, where j is the matrix
+        // K index and step runs 0..7. Each lane can then load 16 adjacent
+        // weights and eight adjacent inputs per token with vector loads.
+        simdgroup_float8x8 b[MM_INPUT_TILES][8];
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < MM_INPUT_TILES; ++t) {
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 2; ++e) {
+                uint token = min(token0 + t * 8 + coord.y + e, num_rows - 1);
+                device const float4* x = reinterpret_cast<device const float4*>(
+                    input + ulong(token) * in_features + k0 + coord.x * 8);
+                float4 lo = x[0];
+                float4 hi = x[1];
+                #pragma clang loop unroll(full)
+                for (uint s = 0; s < 4; ++s) {
+                    b[t][s].thread_elements()[e] = lo[s];
+                    b[t][s + 4].thread_elements()[e] = hi[s];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint w = 0; w < MM_NT; ++w) {
+            uint row = min(row0 + w * 8 + coord.x, out_features - 1);
+            uint k = k0 + coord.y * 8;
+            device const char4* q = reinterpret_cast<device const char4*>(
+                weight + ulong(row) * in_features + k);
+            // The lane's 16 weights fit wholly in one 32-weight scale block.
+            float d = scales[ulong(row) * blocks_per_row + k / 32];
+            float4 values[4];
+            #pragma clang loop unroll(full)
+            for (uint v = 0; v < 4; ++v) {
+                values[v] = float4(q[v]) * d;
+            }
+            #pragma clang loop unroll(full)
+            for (uint step = 0; step < 8; ++step) {
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = values[step / 4][step % 4];
+                a.thread_elements()[1] = values[2 + step / 4][step % 4];
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < MM_INPUT_TILES; ++t) {
+                    simdgroup_multiply_accumulate(acc[w][t], a, b[t][step], acc[w][t]);
+                }
+            }
+        }
+    }
+
+    // Store partial tiles in lane order. All groups contribute before any thread
+    // reads them, and the final sum always visits SIMD groups in ascending order.
+    #pragma clang loop unroll(full)
+    for (uint w = 0; w < MM_NT; ++w) {
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < MM_INPUT_TILES; ++t) {
+            uint base = ((simd_group * MM_NT + w) * MM_INPUT_TILES + t) * 64 + lane * 2;
+            shared[base] = acc[w][t].thread_elements()[0];
+            shared[base + 1] = acc[w][t].thread_elements()[1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tile_elements = MM_NT * MM_INPUT_TILES * 64;
+    uint tid = simd_group * 32 + lane;
+    for (uint index = tid; index < tile_elements; index += MM_NSG * 32) {
+        float sum = 0.0;
+        for (uint s = 0; s < MM_NSG; ++s) {
+            sum += shared[s * tile_elements + index];
+        }
+        uint tile_index = index / 64;
+        uint2 element = q8_mm_lane_coords((index % 64) / 2);
+        uint row = row0 + (tile_index / MM_INPUT_TILES) * 8 + element.x;
+        uint token = token0 + (tile_index % MM_INPUT_TILES) * 8 + element.y + index % 2;
+        if (token < num_rows && row < out_features) {
+            output[ulong(token) * out_features + row] = sum;
+        }
+    }
+}
+
+"#;
+
+/// Explicit kernel selection for batched Q8_0 comparisons and exact tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q8Batched {
+    Rows,
+    Mm,
+}
+
 #[derive(Clone, Copy)]
 struct MatmulShape {
     out_features: usize,
@@ -451,6 +595,8 @@ pub struct MetalMatmul {
     pipeline_bf16: ComputePipelineState,
     pipeline_q8: ComputePipelineState,
     pipeline_q8_rows: ComputePipelineState,
+    pipeline_q8_mm: Option<ComputePipelineState>,
+    q8_batched: Option<Q8Batched>,
     pipeline_gate_up_silu_q8: ComputePipelineState,
     pipeline_qkv_q8: ComputePipelineState,
 }
@@ -483,6 +629,19 @@ impl MetalMatmul {
         let pipeline_q8_rows = device
             .new_compute_pipeline_state_with_function(&function_q8_rows)
             .ok()?;
+        // Compile separately so devices without SIMD-group matrices retain all
+        // existing kernels. An explicit Mm selection reports an unavailable kernel.
+        let pipeline_q8_mm = device
+            .new_library_with_source(Q8_MM_SOURCE, &CompileOptions::new())
+            .and_then(|library| library.get_function("matmul_q8_mm", None))
+            .and_then(|function| device.new_compute_pipeline_state_with_function(&function))
+            .ok()
+            .filter(|pipeline| {
+                pipeline.thread_execution_width() == SIMD_WIDTH
+                    && pipeline.max_total_threads_per_threadgroup()
+                        >= Q8_MM_SIMD_GROUPS as u64 * SIMD_WIDTH
+                    && device.max_threadgroup_memory_length() >= Q8_MM_SHARED_BYTES
+            });
         let function_gate_up = library.get_function("gate_up_silu_q8", None).ok()?;
         let pipeline_gate_up_silu_q8 = device
             .new_compute_pipeline_state_with_function(&function_gate_up)
@@ -499,6 +658,8 @@ impl MetalMatmul {
             pipeline_bf16,
             pipeline_q8,
             pipeline_q8_rows,
+            pipeline_q8_mm,
+            q8_batched: None,
             pipeline_gate_up_silu_q8,
             pipeline_qkv_q8,
         })
@@ -510,6 +671,13 @@ impl MetalMatmul {
 
     pub fn command_queue(&self) -> &CommandQueueRef {
         &self.command_queue
+    }
+
+    /// Override the automatic row threshold (which defaults to Mm for >= 8 rows).
+    /// Explicit Mm also runs below that threshold, but retains the Q8_0 shape
+    /// checks and panics if SIMD-group matrices are unavailable on this device.
+    pub fn set_q8_batched(&mut self, kernel: Q8Batched) {
+        self.q8_batched = Some(kernel);
     }
 
     /// Allocate shared activation storage. The caller synchronizes CPU access with GPU work.
@@ -908,8 +1076,7 @@ impl MetalMatmul {
         let out_features_u32 =
             u32::try_from(out_features).expect("out_features exceeds Metal shader uint range");
 
-        // Several rows of Q8_0 (GGUF block size 32): read each weight row once per
-        // Q8_INPUT_ROWS_PER_GROUP input rows, with the same arithmetic as the mat-vec kernel.
+        // Both batched kernels require the existing GGUF Q8_0 layout checks.
         if let KernelKind::Q8 {
             scales,
             block_size: 32,
@@ -919,7 +1086,38 @@ impl MetalMatmul {
         {
             let num_rows_u32 =
                 u32::try_from(num_rows).expect("num_rows exceeds Metal shader uint range");
-            encoder.set_compute_pipeline_state(&self.pipeline_q8_rows);
+            let use_mm = in_features.is_multiple_of(Q8_MM_K)
+                && match self.q8_batched {
+                    Some(Q8Batched::Rows) => false,
+                    Some(Q8Batched::Mm) => true,
+                    None => num_rows >= Q8_MM_MIN_ROWS && self.pipeline_q8_mm.is_some(),
+                };
+            let (batched_pipeline, threads, groups) = if use_mm {
+                encoder.set_threadgroup_memory_length(0, Q8_MM_SHARED_BYTES);
+                (
+                    self.pipeline_q8_mm
+                        .as_ref()
+                        .expect("Q8 Mm requires SIMD-group matrix support"),
+                    Q8_MM_SIMD_GROUPS as u64 * SIMD_WIDTH,
+                    MTLSize::new(
+                        out_features.div_ceil(Q8_MM_WEIGHT_TILES * 8) as u64,
+                        num_rows.div_ceil(Q8_MM_INPUT_ROWS) as u64,
+                        1,
+                    ),
+                )
+            } else {
+                (
+                    &self.pipeline_q8_rows,
+                    THREADS_PER_ROW,
+                    MTLSize::new(
+                        1,
+                        (out_features as u64)
+                            .div_ceil(SIMD_GROUPS_PER_THREADGROUP * Q8_WEIGHT_ROWS_PER_SIMD),
+                        (num_rows as u64).div_ceil(Q8_INPUT_ROWS_PER_GROUP),
+                    ),
+                )
+            };
+            encoder.set_compute_pipeline_state(batched_pipeline);
             encoder.set_buffer(0, Some(input), 0);
             encoder.set_buffer(1, Some(weight), 0);
             encoder.set_buffer(2, Some(output), 0);
@@ -936,18 +1134,10 @@ impl MetalMatmul {
             }
             encoder.set_buffer(5, Some(scales), 0);
             assert!(
-                self.pipeline_q8_rows.max_total_threads_per_threadgroup() >= THREADS_PER_ROW,
-                "Metal device does not support {THREADS_PER_ROW} threads per threadgroup"
+                batched_pipeline.max_total_threads_per_threadgroup() >= threads,
+                "Metal device does not support {threads} threads per threadgroup"
             );
-            encoder.dispatch_threads(
-                MTLSize::new(
-                    THREADS_PER_ROW,
-                    (out_features as u64)
-                        .div_ceil(SIMD_GROUPS_PER_THREADGROUP * Q8_WEIGHT_ROWS_PER_SIMD),
-                    (num_rows as u64).div_ceil(Q8_INPUT_ROWS_PER_GROUP),
-                ),
-                MTLSize::new(THREADS_PER_ROW, 1, 1),
-            );
+            encoder.dispatch_thread_groups(groups, MTLSize::new(threads, 1, 1));
             return;
         }
 
@@ -1002,4 +1192,22 @@ fn set_u32(encoder: &ComputeCommandEncoderRef, index: u64, value: usize) {
         mem::size_of::<u32>() as u64,
         (&value as *const u32).cast::<c_void>(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q8_mm_pipeline_is_available_on_metal() {
+        if Device::system_default().is_none() {
+            eprintln!("Metal not available, skipping test");
+            return;
+        }
+        let metal = MetalMatmul::new().expect("compile matmul pipelines on a Metal device");
+        assert!(
+            metal.pipeline_q8_mm.is_some(),
+            "Q8 Mm pipeline unavailable on a Metal device; check shader compilation and SIMD-group support"
+        );
+    }
 }
