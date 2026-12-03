@@ -25,6 +25,16 @@ impl TransformerBlock {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&RmsNorm, &Attention, &RmsNorm, &Ffn) {
+        (
+            &self.input_norm,
+            &self.attention,
+            &self.post_attn_norm,
+            &self.ffn,
+        )
+    }
+
     pub fn forward(&self, x: &mut [f32], seq_len: usize, start_pos: usize, cache: &mut LayerCache) {
         assert!(seq_len > 0);
         assert_eq!(x.len() % seq_len, 0);
@@ -40,6 +50,7 @@ impl TransformerBlock {
         for ((value, residual), attention) in x.iter_mut().zip(residual).zip(attention_output) {
             *value = residual + attention;
         }
+        crate::fp_noise::perturb(x);
 
         let residual = x.to_vec();
         for position in x.chunks_exact_mut(hidden_dim) {
@@ -50,6 +61,7 @@ impl TransformerBlock {
         for ((value, residual), ffn) in x.iter_mut().zip(residual).zip(ffn_output) {
             *value = residual + ffn;
         }
+        crate::fp_noise::perturb(x);
     }
 }
 
@@ -66,6 +78,11 @@ impl Transformer {
             final_norm,
             hidden_dim,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&[TransformerBlock], &RmsNorm, usize) {
+        (&self.blocks, &self.final_norm, self.hidden_dim)
     }
 
     pub fn forward(&self, x: &mut [f32], seq_len: usize, start_pos: usize, kv_cache: &mut KvCache) {

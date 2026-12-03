@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: pyxis <model-dir> [prompt] [--bench] [--quantize] [--quantize-int4] [--metal] [--show-tensors]"
+            "Usage: pyxis <model-dir> [prompt] [--bench] [--bench-tokens N] [--quantize] [--quantize-int4] [--metal] [--show-tensors]"
         );
         std::process::exit(1);
     }
@@ -20,16 +20,34 @@ fn main() {
     } else {
         None
     };
+    let bench_tokens_index = args.iter().position(|arg| arg == "--bench-tokens");
+    let bench_tokens = match bench_tokens_index {
+        Some(index) => args
+            .get(index + 1)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                eprintln!("--bench-tokens requires a non-negative integer");
+                std::process::exit(1);
+            }),
+        None => 20,
+    };
     let prompt = args
         .iter()
+        .enumerate()
         .skip(2)
-        .find(|arg| {
-            !matches!(
-                arg.as_str(),
-                "--bench" | "--quantize" | "--quantize-int4" | "--metal" | "--show-tensors"
-            )
+        .find(|(index, arg)| {
+            Some(*index) != bench_tokens_index.map(|i| i + 1)
+                && !matches!(
+                    arg.as_str(),
+                    "--bench"
+                        | "--bench-tokens"
+                        | "--quantize"
+                        | "--quantize-int4"
+                        | "--metal"
+                        | "--show-tensors"
+                )
         })
-        .map_or("Hello", |s| s.as_str());
+        .map_or("Hello", |(_, s)| s.as_str());
 
     let model_path = Path::new(model_dir);
     if show_tensors {
@@ -53,7 +71,7 @@ fn main() {
     let load_time_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
     if bench_mode {
-        let mut result = model.benchmark(prompt, 20);
+        let mut result = model.benchmark(prompt, bench_tokens);
         result.load_time_ms = load_time_ms;
         result.display();
     } else {

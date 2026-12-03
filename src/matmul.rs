@@ -85,11 +85,12 @@ pub fn matmul(
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(result) = metal_matmul_dispatch(input, weight, out_features, in_features) {
+    if let Some(mut result) = metal_matmul_dispatch(input, weight, out_features, in_features) {
+        crate::fp_noise::perturb(&mut result);
         return result;
     }
 
-    (0..num_rows * out_features)
+    let mut result: Vec<f32> = (0..num_rows * out_features)
         .into_par_iter()
         .map(|output_idx| {
             let input_row = output_idx / out_features;
@@ -138,7 +139,9 @@ pub fn matmul(
                 }
             }
         })
-        .collect()
+        .collect();
+    crate::fp_noise::perturb(&mut result);
+    result
 }
 
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {

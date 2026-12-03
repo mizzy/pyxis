@@ -3,6 +3,8 @@ use crate::embedding::Embedding;
 use crate::ffn::Ffn;
 use crate::gguf::GgufFile;
 use crate::kv_cache::KvCache;
+#[cfg(target_os = "macos")]
+use crate::metal_forward::{MetalDecodeState, MetalForward};
 use crate::output_head::OutputHead;
 use crate::rmsnorm::RmsNorm;
 use crate::safetensors::TensorStore;
@@ -21,12 +23,16 @@ const INT4_BLOCK_SIZE: usize = 32;
 
 pub struct BenchmarkResult {
     pub load_time_ms: f64,
+    /// The untimed warm-up prefill: the first GPU submission after loading.
+    pub warmup_prefill_time_ms: f64,
     pub prefill_tokens: usize,
     pub prefill_time_ms: f64,
     pub prefill_tokens_per_sec: f64,
     pub decode_tokens: usize,
     pub decode_time_ms: f64,
     pub decode_tokens_per_sec: f64,
+    /// Part of decode_time_ms spent in the sampler (llama-bench has no sampler).
+    pub sampler_time_ms: f64,
 }
 
 impl BenchmarkResult {
@@ -34,12 +40,23 @@ impl BenchmarkResult {
         eprintln!("=== Pyxis Benchmark ===");
         eprintln!("Model load:  {:.0} ms", self.load_time_ms);
         eprintln!(
+            "Warm-up:     {} tokens in {:.0} ms (first prefill, not timed below)",
+            self.prefill_tokens, self.warmup_prefill_time_ms
+        );
+        eprintln!(
             "Prefill:     {} tokens in {:.0} ms ({:.2} tokens/s)",
             self.prefill_tokens, self.prefill_time_ms, self.prefill_tokens_per_sec
         );
         eprintln!(
             "Decode:      {} tokens in {:.0} ms ({:.2} tokens/s)",
             self.decode_tokens, self.decode_time_ms, self.decode_tokens_per_sec
+        );
+        let without_sampler_ms = self.decode_time_ms - self.sampler_time_ms;
+        eprintln!(
+            "Decode w/o sampler: {} tokens in {:.0} ms ({:.2} tokens/s)",
+            self.decode_tokens,
+            without_sampler_ms,
+            tokens_per_second(self.decode_tokens, without_sampler_ms)
         );
         eprintln!(
             "Total:       {:.0} ms",
@@ -53,6 +70,8 @@ pub struct Model {
     embedding: Embedding,
     transformer: Transformer,
     output_head: OutputHead,
+    #[cfg(target_os = "macos")]
+    metal_forward: Option<MetalForward>,
     sampler: Sampler,
     hidden_dim: usize,
     num_layers: usize,
@@ -78,6 +97,12 @@ struct ModelConfig {
 enum Quantization {
     Int8,
     Int4,
+}
+
+enum DecodeCache {
+    Cpu(KvCache),
+    #[cfg(target_os = "macos")]
+    Metal(MetalDecodeState),
 }
 
 impl Model {
@@ -218,19 +243,39 @@ impl Model {
         );
         let transformer = Transformer::new(blocks, final_norm, config.hidden_size);
         let output_weight = if config.tie_word_embeddings {
-            Weights::F32(embed_tokens_weight)
+            // A GGUF Q8_0 embedding table is the exact source of the F32 copy: each f32 is
+            // q * d with an 8-bit q and an f16 d, which f32 holds without rounding. The Metal
+            // head reads the Q8 table directly (same weight values; only the order of
+            // operations differs). The CPU path, the reference, keeps the F32 head.
+            let native_q8 = if use_metal && quantization.is_none() {
+                match tensor_store.tensor_weights("model.embed_tokens.weight")? {
+                    q8 @ Weights::Int8 { .. } => Some(q8),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            native_q8.unwrap_or(Weights::F32(embed_tokens_weight))
         } else {
             tensor_store.tensor_weights("lm_head.weight")?
         };
         let output_weight = prepare_weights(output_weight, config.vocab_size, config.hidden_size);
         let output_head = OutputHead::new(output_weight, config.vocab_size, config.hidden_size);
         let sampler = Sampler::new(0.7, 0.9, 1.2);
+        #[cfg(target_os = "macos")]
+        let metal_forward = if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+            MetalForward::new(metal, &transformer, &output_head).map_err(io::Error::other)?
+        } else {
+            None
+        };
 
         Ok(Self {
             tokenizer,
             embedding,
             transformer,
             output_head,
+            #[cfg(target_os = "macos")]
+            metal_forward,
             sampler,
             hidden_dim: config.hidden_size,
             num_layers: config.num_hidden_layers,
@@ -243,24 +288,128 @@ impl Model {
         KvCache::new(self.num_layers, self.kv_dim)
     }
 
+    fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
+        let embedding = self.embedding.lookup(token_id as usize);
+        match cache {
+            DecodeCache::Cpu(cache) => {
+                let mut x = embedding.to_vec();
+                self.transformer.forward(&mut x, 1, start_pos, cache);
+                self.output_head.logits(&x)
+            }
+            #[cfg(target_os = "macos")]
+            DecodeCache::Metal(state) => {
+                assert_eq!(state.len(), start_pos);
+                self.metal_forward
+                    .as_ref()
+                    .expect("Metal decode state requires Metal forward")
+                    .decode(&self.transformer, &self.output_head, state, embedding)
+            }
+        }
+    }
+
+    /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
+    /// plus the logits for the token after the prompt.
+    fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+        assert!(!token_ids.is_empty());
+        let seq_len = token_ids.len();
+        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
+        for token_id in token_ids {
+            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(forward) = &self.metal_forward {
+            let capacity = seq_len
+                .checked_add(max_tokens)
+                .expect("Metal decode capacity overflow: prompt length + max tokens");
+            let (state, logits) =
+                forward.prefill(&self.transformer, &self.output_head, &x, capacity);
+            return (DecodeCache::Metal(state), logits);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = max_tokens;
+        let mut kv_cache = self.new_kv_cache();
+        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        let decode_cache = DecodeCache::Cpu(kv_cache);
+        let last_start = (seq_len - 1) * self.hidden_dim;
+        let logits = self
+            .output_head
+            .logits(&x[last_start..last_start + self.hidden_dim]);
+        (decode_cache, logits)
+    }
+
+    /// Returns the logits that predict each of `forced`, feeding `forced` itself
+    /// (teacher forcing). Without `forced`, greedily decodes `num_tokens` tokens, EOS
+    /// included, and returns them with their logits.
+    fn logits_along(
+        &self,
+        prompt: &str,
+        num_tokens: usize,
+        forced: Option<&[u32]>,
+    ) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let prompt_ids = self.tokenizer.encode(prompt);
+        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens);
+        let mut tokens = Vec::with_capacity(num_tokens);
+        let mut all_logits = Vec::with_capacity(num_tokens);
+        for index in 0..num_tokens {
+            let token = match forced {
+                Some(forced) => forced[index],
+                None => crate::output_head::argmax(&logits) as u32,
+            };
+            tokens.push(token);
+            let next = (index + 1 < num_tokens)
+                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache));
+            all_logits.push(std::mem::replace(&mut logits, next.unwrap_or_default()));
+        }
+        (tokens, all_logits)
+    }
+
+    /// Greedy decoding that does not stop at EOS, with the logits behind each choice.
+    pub fn greedy_with_logits(&self, prompt: &str, num_tokens: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.logits_along(prompt, num_tokens, None)
+    }
+
+    /// The logits predicting each token of `tokens` when `tokens` follow `prompt`.
+    pub fn teacher_forced_logits(&self, prompt: &str, tokens: &[u32]) -> Vec<Vec<f32>> {
+        self.logits_along(prompt, tokens.len(), Some(tokens)).1
+    }
+
+    /// Generates token IDs using greedy decoding, excluding EOS.
+    pub fn greedy_token_ids(&self, prompt: &str, max_tokens: usize) -> Vec<u32> {
+        let mut token_ids = self.tokenizer.encode(prompt);
+        let mut generated_token_ids = Vec::new();
+
+        if token_ids.is_empty() || max_tokens == 0 {
+            return generated_token_ids;
+        }
+
+        let (mut decode_cache, logits) = self.prefill(&token_ids, max_tokens);
+        let mut next_token_id = crate::output_head::argmax(&logits) as u32;
+
+        for _ in 0..max_tokens {
+            if next_token_id == self.eos_token_id {
+                break;
+            }
+
+            generated_token_ids.push(next_token_id);
+            token_ids.push(next_token_id);
+
+            let start_pos = token_ids.len() - 1;
+            let logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            next_token_id = crate::output_head::argmax(&logits) as u32;
+        }
+
+        generated_token_ids
+    }
+
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
         let mut token_ids = self.tokenizer.encode(prompt);
-        let mut kv_cache = self.new_kv_cache();
         let mut generated_token_ids = Vec::new();
 
         if token_ids.is_empty() || max_tokens == 0 {
             return String::new();
         }
 
-        let seq_len = token_ids.len();
-        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
-        for token_id in &token_ids {
-            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
-        }
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
-        let last_start = (seq_len - 1) * self.hidden_dim;
-        let last_hidden = &x[last_start..last_start + self.hidden_dim];
-        let mut logits = self.output_head.logits(last_hidden);
+        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
         let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
         for _ in 0..max_tokens {
@@ -274,11 +423,8 @@ impl Model {
             generated_token_ids.push(next_token_id);
             token_ids.push(next_token_id);
 
-            let mut x = self.embedding.lookup(next_token_id as usize).to_vec();
             let start_pos = token_ids.len() - 1;
-            self.transformer
-                .forward(&mut x, 1, start_pos, &mut kv_cache);
-            let mut logits = self.output_head.logits(&x);
+            let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
             next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
         }
 
@@ -290,35 +436,44 @@ impl Model {
         if token_ids.is_empty() {
             return BenchmarkResult {
                 load_time_ms: 0.0,
+                warmup_prefill_time_ms: 0.0,
                 prefill_tokens: 0,
                 prefill_time_ms: 0.0,
                 prefill_tokens_per_sec: 0.0,
                 decode_tokens: 0,
                 decode_time_ms: 0.0,
                 decode_tokens_per_sec: 0.0,
+                sampler_time_ms: 0.0,
             };
         }
 
-        let mut kv_cache = self.new_kv_cache();
         let seq_len = token_ids.len();
 
-        let prefill_start = Instant::now();
-        let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
-        for token_id in &token_ids {
-            x.extend_from_slice(self.embedding.lookup(*token_id as usize));
+        // Untimed warm-up, as llama-bench does: one prefill and one decode step. The first GPU
+        // submission after loading pays a one-time cost. The sampler is not used, so the
+        // timed run below generates exactly what it would without the warm-up.
+        let warmup_start = Instant::now();
+        let (mut warmup_cache, warmup_logits) = self.prefill(&token_ids, 1);
+        let warmup_prefill_time_ms = elapsed_ms(warmup_start);
+        if max_tokens > 0 {
+            let token = crate::output_head::argmax(&warmup_logits) as u32;
+            self.decode_step(token, seq_len, &mut warmup_cache);
         }
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+
+        // Prefill ends with the first logits and a decode-ready cache.
+        let prefill_start = Instant::now();
+        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
         let prefill_time_ms = elapsed_ms(prefill_start);
 
         let mut decode_tokens = 0;
         let mut decode_time_ms = 0.0;
+        let mut sampler_time_ms = 0.0;
 
         if max_tokens > 0 {
             let decode_start = Instant::now();
-            let last_start = (seq_len - 1) * self.hidden_dim;
-            let last_hidden = &x[last_start..last_start + self.hidden_dim];
-            let mut logits = self.output_head.logits(last_hidden);
+            let sampler_start = Instant::now();
             let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
+            sampler_time_ms += elapsed_ms(sampler_start);
 
             for _ in 0..max_tokens {
                 if next_token_id == self.eos_token_id {
@@ -328,12 +483,11 @@ impl Model {
                 decode_tokens += 1;
                 token_ids.push(next_token_id);
 
-                let mut x = self.embedding.lookup(next_token_id as usize).to_vec();
                 let start_pos = token_ids.len() - 1;
-                self.transformer
-                    .forward(&mut x, 1, start_pos, &mut kv_cache);
-                let mut logits = self.output_head.logits(&x);
+                let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+                let sampler_start = Instant::now();
                 next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
+                sampler_time_ms += elapsed_ms(sampler_start);
             }
 
             decode_time_ms = elapsed_ms(decode_start);
@@ -341,12 +495,14 @@ impl Model {
 
         BenchmarkResult {
             load_time_ms: 0.0,
+            warmup_prefill_time_ms,
             prefill_tokens: seq_len,
             prefill_time_ms,
             prefill_tokens_per_sec: tokens_per_second(seq_len, prefill_time_ms),
             decode_tokens,
             decode_time_ms,
             decode_tokens_per_sec: tokens_per_second(decode_tokens, decode_time_ms),
+            sampler_time_ms,
         }
     }
 }
@@ -607,12 +763,14 @@ mod tests {
     fn benchmark_result_has_positive_values() {
         let result = BenchmarkResult {
             load_time_ms: 10.0,
+            warmup_prefill_time_ms: 40.0,
             prefill_tokens: 5,
             prefill_time_ms: 20.0,
             prefill_tokens_per_sec: 250.0,
             decode_tokens: 7,
             decode_time_ms: 30.0,
             decode_tokens_per_sec: 233.33,
+            sampler_time_ms: 5.0,
         };
 
         assert_eq!(result.load_time_ms, 10.0);

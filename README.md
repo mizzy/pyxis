@@ -12,7 +12,7 @@ constellation), part of the ancient Argo Navis ship family.
 
 ## Target Model
 
-Qwen3-1.7B (24 transformer layers, 2048 hidden dimensions, ~151K
+Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
 vocabulary).
 
 ## Components

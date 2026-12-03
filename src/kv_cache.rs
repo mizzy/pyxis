@@ -19,6 +19,11 @@ impl KvCache {
     pub fn layer_mut(&mut self, layer_idx: usize) -> &mut LayerCache {
         &mut self.layers[layer_idx]
     }
+
+    #[cfg(all(target_os = "macos", test))]
+    pub(crate) fn layers(&self) -> &[LayerCache] {
+        &self.layers
+    }
 }
 
 impl LayerCache {

@@ -58,6 +58,14 @@ impl Weights {
         self.len() == 0
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_metal(&self) -> bool {
+        matches!(
+            self,
+            Self::MetalF32 { .. } | Self::MetalBf16 { .. } | Self::MetalInt8 { .. }
+        )
+    }
+
     pub fn as_f32(&self) -> &[f32] {
         match self {
             Self::F32(values) => values,
