@@ -60,9 +60,6 @@ struct Activations {
     attn_out: Buffer,
     gate: Buffer,
     up: Buffer,
-    scores: Buffer,
-    /// Longest attended length the scores buffer has room for.
-    max_cached_len: usize,
 }
 
 /// Per-generation, fixed-capacity shared storage. Only the initialized KV prefix is read.
@@ -112,7 +109,7 @@ impl MetalForward {
         assert_eq!(hidden_dim, attn_hidden_dim);
         assert_eq!(hidden_dim, ffn_hidden_dim);
 
-        let kernels = MetalKernels::new(matmul.device())?;
+        let kernels = MetalKernels::new(matmul.device(), head_dim)?;
         let layers = blocks
             .iter()
             .map(|block| {
@@ -149,7 +146,7 @@ impl MetalForward {
         }))
     }
 
-    fn activations(&self, rows: usize, max_cached_len: usize) -> Activations {
+    fn activations(&self, rows: usize) -> Activations {
         let scratch = |width: usize| {
             self.matmul
                 .create_scratch_buffer(rows.checked_mul(width).unwrap())
@@ -165,8 +162,6 @@ impl MetalForward {
             attn_out: scratch(self.q_dim),
             gate: scratch(self.intermediate_size),
             up: scratch(self.intermediate_size),
-            scores: scratch(self.num_q_heads.checked_mul(max_cached_len).unwrap()),
-            max_cached_len,
         }
     }
 
@@ -188,7 +183,7 @@ impl MetalForward {
             "Metal decode capacity exceeded: prompt length {rows}, capacity {capacity}"
         );
         let mut state = MetalDecodeState {
-            activations: self.activations(1, capacity),
+            activations: self.activations(1),
             logits: self.matmul.create_scratch_buffer(self.vocab_size),
             caches: (0..self.layers.len())
                 .map(|_| MetalLayerCache::new(self.matmul.device(), capacity, self.kv_dim))
@@ -202,7 +197,7 @@ impl MetalForward {
             capacity,
             len: 0,
         };
-        let prompt = self.activations(rows, rows);
+        let prompt = self.activations(rows);
         write_shared(&prompt.hidden, embeddings);
         let last_row_bytes = mem::size_of_val(&embeddings[..self.hidden_dim]) as u64;
 
@@ -291,8 +286,7 @@ impl MetalForward {
         start_pos: usize,
     ) {
         assert_eq!(rows, activations.rows);
-        let cached_len = start_pos + rows;
-        assert!(cached_len <= activations.max_cached_len);
+        assert!(start_pos.checked_add(rows).unwrap() <= state.capacity);
         let a = activations;
         let (blocks, _, _) = transformer.metal_parts();
         for (layer, ((block, norms), cache)) in blocks
@@ -370,25 +364,13 @@ impl MetalForward {
                 norms.q.as_ref().map_or(0.0, |norm| norm.eps),
                 norms.k.as_ref().map_or(0.0, |norm| norm.eps),
             );
-            self.kernels.encode_attention_scores(
+            self.kernels.encode_attention(
                 encoder,
                 &a.q,
                 cache,
-                &a.scores,
-                rows,
-                start_pos,
-                self.num_q_heads,
-                self.head_dim,
-            );
-            self.kernels
-                .encode_softmax(encoder, &a.scores, rows * self.num_q_heads, cached_len);
-            self.kernels.encode_weighted_v(
-                encoder,
-                &a.scores,
-                cache,
                 &a.attn_out,
                 rows,
-                cached_len,
+                start_pos,
                 self.num_q_heads,
                 self.head_dim,
             );

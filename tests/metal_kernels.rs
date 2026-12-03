@@ -25,7 +25,7 @@ fn context() -> Option<(MetalMatmul, MetalKernels)> {
     }
     // Shader compilation failures on a machine with Metal must fail, not silently skip.
     let metal = MetalMatmul::new().expect("compile matmul pipelines");
-    let kernels = MetalKernels::new(metal.device()).expect("compile decode pipelines");
+    let kernels = MetalKernels::new(metal.device(), HEAD_DIM).expect("compile decode pipelines");
     Some((metal, kernels))
 }
 
@@ -131,58 +131,71 @@ fn assert_within_bound(name: &str, actual: &[f32], reference: &[f64], bound: &[f
     eprintln!("{name}: max error / bound = {worst:.3}");
 }
 
-// These references preserve the private helpers and loops in attention.rs/ffn.rs.
-// The complete chains below also exercise the public Attention::forward and Ffn::forward.
-fn cpu_softmax(scores: &mut [f32]) {
-    let max = scores
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, |acc, score| acc.max(score));
-    let mut sum = 0.0;
-    for score in scores.iter_mut() {
-        *score = (*score - max).exp();
-        sum += *score;
-    }
-    for score in scores {
-        *score /= sum;
-    }
-}
-
-fn cpu_scores(queries: &[f32], keys: &[f32], num_rows: usize, start_pos: usize) -> Vec<f32> {
-    let cached_len = start_pos + num_rows;
-    let mut scores = vec![f32::NEG_INFINITY; num_rows * Q_HEADS * cached_len];
-    let scale = (HEAD_DIM as f32).sqrt();
+fn attention_f64(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    num_rows: usize,
+    start_pos: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let scale = (HEAD_DIM as f64).sqrt();
+    let mut output = vec![0.0; num_rows * Q_DIM];
+    let mut bound = vec![0.0; output.len()];
     for pos in 0..num_rows {
+        let attended_len = start_pos + pos + 1;
         for q_head in 0..Q_HEADS {
             let kv_head = q_head * KV_HEADS / Q_HEADS;
             let q_start = pos * Q_DIM + q_head * HEAD_DIM;
-            for key_pos in 0..=start_pos + pos {
+            let mut scores = Vec::with_capacity(attended_len);
+            let mut max_abs_products = 0.0_f64;
+            for key_pos in 0..attended_len {
                 let k_start = key_pos * KV_DIM + kv_head * HEAD_DIM;
-                let dot = (0..HEAD_DIM)
-                    .map(|dim| queries[q_start + dim] * keys[k_start + dim])
-                    .sum::<f32>();
-                scores[(pos * Q_HEADS + q_head) * cached_len + key_pos] = dot / scale;
+                let mut dot = 0.0;
+                let mut abs_products = 0.0;
+                for dim in 0..HEAD_DIM {
+                    let product = queries[q_start + dim] as f64 * keys[k_start + dim] as f64;
+                    dot += product;
+                    abs_products += product.abs();
+                }
+                scores.push(dot / scale);
+                max_abs_products = max_abs_products.max(abs_products / scale);
             }
-        }
-    }
-    scores
-}
+            let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let minimum = scores.iter().copied().fold(f64::INFINITY, f64::min);
+            let probabilities: Vec<_> = scores
+                .iter()
+                .map(|score| (score - maximum).exp())
+                .collect();
+            let sum: f64 = probabilities.iter().sum();
 
-fn cpu_weighted_v(scores: &[f32], values: &[f32], num_rows: usize, cached_len: usize) -> Vec<f32> {
-    let mut output = vec![0.0; num_rows * Q_DIM];
-    for pos in 0..num_rows {
-        for q_head in 0..Q_HEADS {
-            let kv_head = q_head * KV_HEADS / Q_HEADS;
-            let row = &scores[(pos * Q_HEADS + q_head) * cached_len..][..cached_len];
-            for (key_pos, score) in row.iter().enumerate() {
+            // First order: B_d = sum_j p_j*|v_jd| * [2E + gamma(4t+4) + (2R+32t)u].
+            // E = gamma(n+8)*max_j sum_d |q_d*k_jd|/sqrt(n) covers dot/scale roundoff;
+            // score perturbations move probabilities relatively by <= 2E. With four groups,
+            // t = ceil(L/4)+4 bounds update/merge depth; the two multiply/add chains give
+            // gamma(4t+4). Exponent differences telescope over score range R, giving 2R*u.
+            // c=32 budgets <=8u per precise::exp on both sides of normalization, division,
+            // and first-order slack. These inputs keep all nonzero exp results normal.
+            let score_error = gamma(HEAD_DIM + 8) * max_abs_products;
+            let depth = attended_len.div_ceil(4) + 4;
+            let relative = 2.0 * score_error
+                + gamma(4 * depth + 4)
+                + (2.0 * (maximum - minimum) + 32.0 * depth as f64) * UNIT_ROUNDOFF;
+            for (key_pos, probability) in probabilities.iter().enumerate() {
+                let probability = probability / sum;
                 let v_start = key_pos * KV_DIM + kv_head * HEAD_DIM;
                 for dim in 0..HEAD_DIM {
-                    output[pos * Q_DIM + q_head * HEAD_DIM + dim] += score * values[v_start + dim];
+                    let index = q_start + dim;
+                    let value = values[v_start + dim] as f64;
+                    output[index] += probability * value;
+                    bound[index] += probability * value.abs();
                 }
+            }
+            for limit in &mut bound[q_start..q_start + HEAD_DIM] {
+                *limit *= relative;
             }
         }
     }
-    output
+    (output, bound)
 }
 
 #[test]
@@ -455,100 +468,89 @@ fn kv_append_matches_cpu_and_keeps_fixed_capacity() {
 }
 
 #[test]
-fn attention_scores_match_cpu_with_gqa_and_causal_mask() {
+fn attention_within_f32_error_bound_for_gqa_and_causal_mask() {
     let Some((metal, kernels)) = context() else {
         return;
     };
     let mut seed = 41;
-    for (start_pos, rows) in [(0, 3), (3, 2), (6, 1)] {
+    let mut cases = vec![(0, 33)];
+    for attended_len in [1, 2, 31, 33, 128, 300] {
+        cases.push((attended_len - 1, 1));
+        let rows = attended_len.min(3);
+        if rows > 1 {
+            cases.push((attended_len - rows, rows));
+        }
+    }
+    for (start_pos, rows) in cases {
         let cached_len = start_pos + rows;
-        let queries = random_values(rows * Q_DIM, &mut seed);
-        let keys = random_values(cached_len * KV_DIM, &mut seed);
-        let cache = MetalLayerCache::new(metal.device(), 7, KV_DIM);
-        write(cache.keys(), &keys);
-        let q = metal.create_buffer(&queries);
-        let scores = metal.create_scratch_buffer(rows * Q_HEADS * cached_len);
-        submit(&metal, |encoder| {
-            kernels.encode_attention_scores(
-                encoder, &q, &cache, &scores, rows, start_pos, Q_HEADS, HEAD_DIM,
-            )
-        });
-        assert_close(
-            &format!("attention scores start={start_pos}"),
-            &read(&scores, rows * Q_HEADS * cached_len),
-            &cpu_scores(&queries, &keys, rows, start_pos),
-            1e-6,
-        );
+        for mode in ["random", "uniform", "wide"] {
+            let mut queries = random_values(rows * Q_DIM, &mut seed);
+            let mut keys = random_values(cached_len * KV_DIM, &mut seed);
+            let mut values = random_values(keys.len(), &mut seed);
+            if mode == "uniform" {
+                queries.fill(0.0);
+            } else if mode == "wide" {
+                // Ascending scores repeatedly rescale each group's running maximum;
+                // the other Q head sharing its K/V sees the reversed score order.
+                for pos in 0..rows {
+                    for q_head in 0..Q_HEADS {
+                        let q_start = pos * Q_DIM + q_head * HEAD_DIM;
+                        queries[q_start..q_start + HEAD_DIM]
+                            .fill(if q_head % 2 == 0 { 1.0 } else { -1.0 });
+                    }
+                }
+                for key_pos in 0..cached_len {
+                    let score = if cached_len == 1 {
+                        0.0
+                    } else {
+                        -30.0 + 60.0 * key_pos as f32 / (cached_len - 1) as f32
+                    };
+                    for kv_head in 0..KV_HEADS {
+                        let k_start = key_pos * KV_DIM + kv_head * HEAD_DIM;
+                        let value = score * (HEAD_DIM as f32).sqrt() / HEAD_DIM as f32;
+                        keys[k_start..k_start + HEAD_DIM].fill(value);
+                    }
+                }
+            }
+            for key in values.chunks_exact_mut(HEAD_DIM) {
+                key[0] = 0.0;
+            }
+            let (reference, bound) = attention_f64(&queries, &keys, &values, rows, start_pos);
+            let capacity = cached_len + 7;
+            let cache = MetalLayerCache::new(metal.device(), capacity, KV_DIM);
+            // Poison unused capacity so reading beyond the initialized prefix fails.
+            write(cache.keys(), &vec![f32::NAN; capacity * KV_DIM]);
+            write(cache.values(), &vec![f32::NAN; capacity * KV_DIM]);
+            write(cache.keys(), &keys);
+            write(cache.values(), &values);
+            let q = metal.create_buffer(&queries);
+            let output = metal.create_buffer(&vec![0.125; rows * Q_DIM + 7]);
+            submit(&metal, |encoder| {
+                kernels.encode_attention(
+                    encoder, &q, &cache, &output, rows, start_pos, Q_HEADS, HEAD_DIM,
+                )
+            });
+            let actual = read(&output, rows * Q_DIM + 7);
+            assert_within_bound(
+                &format!("attention start={start_pos} rows={rows} mode={mode}"),
+                &actual[..reference.len()],
+                &reference,
+                &bound,
+            );
+            assert_bits(
+                "attention output tail",
+                &actual[reference.len()..],
+                &[0.125; 7],
+            );
+            assert_bits("attention Q input", &read(&q, queries.len()), &queries);
+            assert_bits("attention K cache", &read(cache.keys(), keys.len()), &keys);
+            assert_bits(
+                "attention V cache",
+                &read(cache.values(), values.len()),
+                &values,
+            );
+        }
     }
-}
-
-#[test]
-fn softmax_matches_cpu_with_masks_and_large_scores() {
-    let Some((metal, kernels)) = context() else {
-        return;
-    };
-    let mut seed = 53;
-    let rows = 3 * Q_HEADS;
-    let width = 7;
-    let mut input = random_values(rows * width, &mut seed);
-    input[..7].copy_from_slice(&[
-        1000.0,
-        1001.0,
-        999.0,
-        -1000.0,
-        f32::NEG_INFINITY,
-        998.0,
-        997.0,
-    ]);
-    input[7..14].copy_from_slice(&[
-        0.0,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-    ]);
-    input[14..21].fill(0.0);
-    let mut expected = input.clone();
-    for row in expected.chunks_exact_mut(width) {
-        cpu_softmax(row);
-    }
-    let scores = metal.create_buffer(&input);
-    submit(&metal, |encoder| {
-        kernels.encode_softmax(encoder, &scores, rows, width)
-    });
-    assert_close("softmax", &read(&scores, input.len()), &expected, 2e-7);
-}
-
-#[test]
-fn weighted_v_matches_cpu_gqa_reduction() {
-    let Some((metal, kernels)) = context() else {
-        return;
-    };
-    let mut seed = 67;
-    let rows = 3;
-    let cached_len = 7;
-    let mut probabilities = random_values(rows * Q_HEADS * cached_len, &mut seed);
-    for row in probabilities.chunks_exact_mut(cached_len) {
-        cpu_softmax(row);
-    }
-    let values = random_values(cached_len * KV_DIM, &mut seed);
-    let cache = MetalLayerCache::new(metal.device(), cached_len, KV_DIM);
-    write(cache.values(), &values);
-    let scores = metal.create_buffer(&probabilities);
-    let output = metal.create_scratch_buffer(rows * Q_DIM);
-    submit(&metal, |encoder| {
-        kernels.encode_weighted_v(
-            encoder, &scores, &cache, &output, rows, cached_len, Q_HEADS, HEAD_DIM,
-        )
-    });
-    assert_close(
-        "weighted V",
-        &read(&output, rows * Q_DIM),
-        &cpu_weighted_v(&probabilities, &values, rows, cached_len),
-        1e-7,
-    );
 }
 
 #[test]
@@ -771,17 +773,15 @@ fn attention_chain_matches_attention_forward() {
         let mut cpu_cache = LayerCache::new(KV_DIM);
         // Prefill, decode at nonzero start, a second chunk, and the last capacity position.
         for (start_pos, rows) in [(0, 3), (3, 1), (4, 2), (6, 1)] {
-            let cached_len = start_pos + rows;
             let input = random_values(rows * hidden_dim, &mut seed);
             let expected = attention.forward(&input, rows, start_pos, &mut cpu_cache);
             let x = metal.create_buffer(&input);
             let q = metal.create_scratch_buffer(rows * Q_DIM);
             let k = metal.create_scratch_buffer(rows * KV_DIM);
             let v = metal.create_scratch_buffer(rows * KV_DIM);
-            let scores = metal.create_scratch_buffer(rows * Q_HEADS * cached_len);
             let heads = metal.create_scratch_buffer(rows * Q_DIM);
             let output = metal.create_scratch_buffer(rows * hidden_dim);
-            // Four matmuls and the full attention kernel chain, one encoder and one commit.
+            // Four matmuls and fused attention, one encoder and one commit.
             submit(&metal, |encoder| {
                 metal.encode_matmul(encoder, &x, &wq_gpu, &q, rows, Q_DIM, hidden_dim);
                 metal.encode_matmul(encoder, &x, &wk_gpu, &k, rows, KV_DIM, hidden_dim);
@@ -807,12 +807,8 @@ fn attention_chain_matches_attention_forward() {
                     EPS,
                 );
                 kernels.encode_kv_append(encoder, &k, &v, &cache, start_pos, rows);
-                kernels.encode_attention_scores(
-                    encoder, &q, &cache, &scores, rows, start_pos, Q_HEADS, HEAD_DIM,
-                );
-                kernels.encode_softmax(encoder, &scores, rows * Q_HEADS, cached_len);
-                kernels.encode_weighted_v(
-                    encoder, &scores, &cache, &heads, rows, cached_len, Q_HEADS, HEAD_DIM,
+                kernels.encode_attention(
+                    encoder, &q, &cache, &heads, rows, start_pos, Q_HEADS, HEAD_DIM,
                 );
                 metal.encode_matmul(encoder, &heads, &wo_gpu, &output, rows, hidden_dim, Q_DIM);
             });
