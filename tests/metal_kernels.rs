@@ -270,7 +270,9 @@ fn qk_norm_rope_within_f32_error_bound_at_zero_and_nonzero_start() {
                 // (the RMSNorm bound, or 0), two products and one add give an error of at most
                 // (|x0 c| + |x1 s|) (e + 2u).
                 let normed: Vec<f64> = input
-                    .chunks_exact(HEAD_DIM)
+                    .as_chunks::<HEAD_DIM>()
+                    .0
+                    .iter()
                     .flat_map(|head| {
                         if normalize {
                             rmsnorm_f64(head, &weights, EPS)
@@ -287,7 +289,7 @@ fn qk_norm_rope_within_f32_error_bound_at_zero_and_nonzero_start() {
                 let half = HEAD_DIM / 2;
                 let mut reference = vec![0.0; normed.len()];
                 let mut bound = vec![0.0; normed.len()];
-                for (head_index, head) in normed.chunks_exact(HEAD_DIM).enumerate() {
+                for (head_index, head) in normed.as_chunks::<HEAD_DIM>().0.iter().enumerate() {
                     let pos = start_pos + head_index / num_heads;
                     let base = head_index * HEAD_DIM;
                     for i in 0..half {
@@ -512,7 +514,7 @@ fn attention_within_f32_error_bound_for_gqa_and_causal_mask() {
                     }
                 }
             }
-            for key in values.chunks_exact_mut(HEAD_DIM) {
+            for key in values.as_chunks_mut::<HEAD_DIM>().0 {
                 key[0] = 0.0;
             }
             let (reference, bound) = attention_f64(&queries, &keys, &values, rows, start_pos);
