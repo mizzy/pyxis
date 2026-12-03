@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Metal vs the CPU reference under the tolerance standard (plan-speed2.md section 4).
 //!
 //! T2: the Metal path is fed the CPU reference's greedy tokens (teacher forcing), so a
