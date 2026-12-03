@@ -1,5 +1,4 @@
 use crate::output_head::argmax;
-use rayon::prelude::*;
 use std::cell::Cell;
 
 const DEFAULT_RNG_SEED: u64 = 42;
@@ -34,22 +33,23 @@ impl Sampler {
 
     fn apply_temperature(&self, logits: &mut [f32]) {
         let temperature = self.temperature;
-        logits
-            .par_iter_mut()
-            .for_each(|logit| *logit /= temperature);
+        for logit in logits {
+            *logit /= temperature;
+        }
     }
 
     fn apply_top_p_and_sample(&self, logits: &mut [f32]) -> usize {
         assert!(!logits.is_empty());
 
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        // Element-wise work in parallel gives the same values; the sum stays sequential.
-        let mut probs = logits
-            .par_iter()
-            .map(|&logit| (logit - max).exp())
-            .collect::<Vec<_>>();
-        let sum = probs.iter().sum::<f32>();
-        probs.par_iter_mut().for_each(|prob| *prob /= sum);
+        let mut probs = Vec::with_capacity(logits.len());
+        let mut sum = 0.0_f32;
+        // Keep the f32 sum in index order to preserve seeded sampling.
+        for &logit in logits.iter() {
+            let prob = (logit - max).exp();
+            probs.push(prob);
+            sum += prob;
+        }
 
         // Tokens below this probability hold under (1 - top_p) / 2 of the mass together, so
         // the prefix normally lies among the tokens at or above it. Those are exactly the
@@ -57,14 +57,19 @@ impl Sampler {
         // do not reach top_p (or NaN/odd top_p values), fall back to the whole vocabulary.
         let threshold = (1.0 - self.top_p) / (2.0 * probs.len() as f32);
         if sum.is_finite() && threshold > 0.0 {
-            let mut candidates = probs
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, prob)| prob >= threshold)
-                .collect::<Vec<_>>();
+            let mut candidates = Vec::new();
+            for (idx, prob) in probs.iter_mut().enumerate() {
+                *prob /= sum;
+                if *prob >= threshold {
+                    candidates.push((idx, *prob));
+                }
+            }
             if let Some(cutoff_idx) = self.sort_top_p_prefix(&mut candidates) {
                 return self.sample_from(&candidates[..cutoff_idx]);
+            }
+        } else {
+            for prob in &mut probs {
+                *prob /= sum;
             }
         }
         let mut probs = probs.into_iter().enumerate().collect::<Vec<_>>();
@@ -319,6 +324,45 @@ mod tests {
         let token_id = sampler.sample(&mut logits, &[1]);
 
         assert!(token_id < logits.len());
+    }
+
+    #[test]
+    fn non_unit_temperature_matches_stable_sort() {
+        let mut state = 123456789_u64;
+        let logits = (0..151936)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let uniform = (state >> 40) as f32 / (1_u32 << 24) as f32;
+                (2.0 * uniform - 1.0) * 8.0
+            })
+            .collect::<Vec<_>>();
+
+        for temperature in [0.1, 0.7, 2.0] {
+            for top_p in [0.0, 0.9, 1.0] {
+                for seed in [0, 1, DEFAULT_RNG_SEED, u64::MAX] {
+                    let sampler = Sampler::new(temperature, top_p, 1.0);
+                    let reference = Sampler::new(temperature, top_p, 1.0);
+                    sampler.rng_state.set(seed);
+                    reference.rng_state.set(seed);
+
+                    for draw in 0..5 {
+                        let mut actual_logits = logits.clone();
+                        let mut reference_logits = logits.clone();
+                        for logit in &mut reference_logits {
+                            *logit /= temperature;
+                        }
+
+                        assert_eq!(
+                            sampler.sample(&mut actual_logits, &[]),
+                            reference.reference_apply_top_p_and_sample(&mut reference_logits),
+                            "temperature={temperature}, top_p={top_p}, seed={seed}, draw={draw}"
+                        );
+                        assert_eq!(actual_logits, reference_logits);
+                        assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
