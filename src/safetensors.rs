@@ -256,7 +256,9 @@ impl SafeTensors {
         match info.dtype {
             Dtype::BF16 => Ok(Weights::Bf16(
                 bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
                     .collect(),
             )),
@@ -315,15 +317,21 @@ impl SafeTensors {
 fn decode_f32(dtype: Dtype, bytes: &[u8]) -> Vec<f32> {
     match dtype {
         Dtype::F32 => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect(),
         Dtype::F16 => bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
             .collect(),
         Dtype::BF16 => bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| half::bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
             .collect(),
     }

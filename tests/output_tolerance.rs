@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Metal vs the CPU reference under the tolerance standard (plan-speed2.md section 4).
 //!
 //! T2: the Metal path is fed the CPU reference's greedy tokens (teacher forcing), so a
@@ -59,16 +61,25 @@ fn metal_logits_stay_within_noise_envelope_of_cpu_reference() {
     }
     println!("{}", total.row("all"));
 
-    println!("\n|Δlogit| distribution (histogram bin upper edges)\n{}", LogitStats::QUANTILE_HEADER);
+    println!(
+        "\n|Δlogit| distribution (histogram bin upper edges)\n{}",
+        LogitStats::QUANTILE_HEADER
+    );
     for (name, stats) in &per_prompt {
         println!("{}", stats.quantile_row(name));
     }
     println!("{}", total.quantile_row("all"));
 
-    println!("\n| prompt | first divergence in 32 | first divergence in 128 | first divergence in {num_tokens} | reference margin there |");
+    println!(
+        "\n| prompt | first divergence in 32 | first divergence in 128 | first divergence in {num_tokens} | reference margin there |"
+    );
     println!("|---|---|---|---|---|");
     for (name, first, margin) in &divergences {
-        let within = |n: usize| first.filter(|&i| i < n).map_or("none".to_string(), |i| i.to_string());
+        let within = |n: usize| {
+            first
+                .filter(|&i| i < n)
+                .map_or("none".to_string(), |i| i.to_string())
+        };
         let margin = margin.map_or("-".to_string(), |m| format!("{m:.3e}"));
         println!(
             "| {name} | {} | {} | {} | {margin} |",
@@ -110,7 +121,9 @@ fn tied_head_f32_weights_are_exact_q8_products() {
         scales,
         block_size,
         ..
-    } = gguf.tensor_weights("token_embd.weight").expect("Q8 embedding")
+    } = gguf
+        .tensor_weights("token_embd.weight")
+        .expect("Q8 embedding")
     else {
         panic!("token_embd.weight is not Q8_0");
     };

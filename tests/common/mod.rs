@@ -10,7 +10,11 @@ pub const NUM_TOKENS: usize = 128;
 pub fn tolerance_tokens() -> usize {
     std::env::var("PYXIS_TOLERANCE_TOKENS")
         .ok()
-        .map(|value| value.parse().expect("PYXIS_TOLERANCE_TOKENS must be a count"))
+        .map(|value| {
+            value
+                .parse()
+                .expect("PYXIS_TOLERANCE_TOKENS must be a count")
+        })
         .unwrap_or(NUM_TOKENS)
 }
 
@@ -119,7 +123,11 @@ impl LogitStats {
         self.top5_agree += usize::from(same_set(5));
         self.top10_agree += usize::from(same_set(10));
         let (lr, la) = (log_softmax(reference), log_softmax(actual));
-        self.kl_sum += lr.iter().zip(&la).map(|(r, a)| r.exp() * (r - a)).sum::<f64>();
+        self.kl_sum += lr
+            .iter()
+            .zip(&la)
+            .map(|(r, a)| r.exp() * (r - a))
+            .sum::<f64>();
     }
 
     pub fn merge(&mut self, other: &LogitStats) {
