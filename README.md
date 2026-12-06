@@ -47,6 +47,77 @@ pyxis /path/to/qwen3-1.7b/ "Hello" --metal
 pyxis /path/to/qwen3-1.7b/ "Hello" --bench
 ```
 
+## Benchmarks
+
+Pyxis (Metal) vs llama.cpp on the same machine and model file.
+
+- Machine: Apple M4 Max, 128 GB, macOS 15.7.9 (24G830)
+- Model: `Qwen3-1.7B-Q8_0.gguf` (Q8_0 weights, used as-is by both)
+- Pyxis: commit `875bcee`, `cargo build --release`
+- llama.cpp: 0.8.0 (build 11960, commit `8642541b2`, Homebrew, ggml 0.28.0)
+- Measured: 2026-12-06
+
+Commands (`$P15` is the 15-token prompt `<|im_start|>user\nWhat is 1+1?<|im_end|>\n<|im_start|>assistant\n`;
+`$P128` is a 128-token prompt of the same chat form, shown below):
+
+```sh
+pyxis Qwen3-1.7B-Q8_0.gguf "$P15"  --bench --bench-tokens 128 --metal
+pyxis Qwen3-1.7B-Q8_0.gguf "$P128" --bench --bench-tokens 128 --metal
+GGML_METAL_BF16_DISABLE=1 llama-bench -m Qwen3-1.7B-Q8_0.gguf -p 15  -n 128 -ngl 99 -r 1 -o md
+GGML_METAL_BF16_DISABLE=1 llama-bench -m Qwen3-1.7B-Q8_0.gguf -p 128 -n 0   -ngl 99 -r 1 -o md
+```
+
+Measurement rule: the four commands are run interleaved, 3 rounds, in one session;
+the whole session holds the machine's exclusive build slot (nothing else heavy
+runs), and each run starts only when the 1-minute load average is below 4.
+All runs are shown, none dropped.
+
+Tokens per second (run 1 / run 2 / run 3):
+
+| | Pyxis | llama.cpp |
+|---|---|---|
+| Prefill, 15 tokens | 1854 / 1835 / 1822 | 1972 / 1898 / 1956 |
+| Prefill, 128 tokens | 3447 / 3402 / 3464 | 3615 / 3562 / 3606 |
+| Decode, 128 tokens, without sampler | 192.8 / 170.8 / 193.6 | 195.5 / 171.2 / 194.0 |
+| Decode, 128 tokens, with sampler | 181.1 / 160.0 / 181.9 | — |
+
+Notes:
+
+- llama-bench does not run a sampler, so only the "without sampler" decode row
+  is like-for-like. The "with sampler" row is Pyxis's end-to-end decode
+  (temperature, top-p, repetition penalty).
+- Decode is measured from the 15-token prompt run on both sides. The decode
+  that follows Pyxis's 128-token prompt is left out: it runs at a longer context
+  than llama-bench's tg128 (which starts from an empty context), so it is not
+  like-for-like.
+- `$P128` must be passed with its trailing newline: a plain `"$(cat file)"`
+  strips it and gives a 127-token prompt. The runs above use exactly 128 tokens.
+- Pyxis's prefill time includes allocating the decode state, KV caches, RoPE
+  table and prompt buffers on every prefill call; llama-bench allocates its
+  context before its timed region. This was measured at ~1.2 ms of a ~8.3 ms
+  prefill at 15 tokens, which accounts for most of the remaining prefill gap.
+- Decode in run 2 is lower on both sides (Pyxis 170.8, llama.cpp 171.2) than in
+  runs 1 and 3; it is shown as measured.
+- Speed changes are held to an output tolerance: `tests/output_tolerance.rs`
+  (`metal_logits_stay_within_noise_envelope_of_cpu_reference`, run with
+  `cargo test --release --test output_tolerance -- --ignored`) requires the Metal
+  logits to stay within D = 4.067421e-4 (max |Δlogit|) of the CPU reference over
+  128 generated positions.
+
+To update: re-run the commands above under the same rule and replace the table,
+the Pyxis commit and the date.
+
+<details>
+<summary>128-token prompt</summary>
+
+```text
+<|im_start|>user
+Photosynthesis is the process by which green plants, algae and some bacteria convert light energy into chemical energy. During this process, carbon dioxide and water are combined to form glucose and oxygen, using the energy of sunlight captured by chlorophyll in the chloroplasts. The light-dependent reactions take place in the thylakoid membranes and produce ATP and NADPH, which are then used by the Calvin cycle in the stroma to fix carbon into sugars. This process is the foundation of nearly every food chain on Earth and the main source of the oxygen in our atmosphere. Please summarize it very briefly<|im_end|>
+<|im_start|>assistant
+```
+
+</details>
+
 ## License
 
 MIT
