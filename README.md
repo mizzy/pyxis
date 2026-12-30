@@ -16,8 +16,8 @@ constellation), part of the ancient Argo Navis ship family.
   vocabulary; CPU and Metal.
 - zenz-v3.2-small (GPT-2): 12 layers, 768 hidden dimensions, 6000-token
   vocabulary, 1024-position context; CPU with F32 weights. Quantized GGUF
-  tensors are dequantized to F32 when loaded. Optional int8/int4 quantization
-  uses the existing CPU path; Metal requests return an explicit error.
+  tensors are dequantized to F32 when loaded; Metal requests return an explicit
+  error.
 
 ## Components
 
@@ -29,7 +29,7 @@ constellation), part of the ancient Argo Navis ship family.
 | Transformer block | Self-attention + FFN, repeated per layer |
 | KV cache | Cache past key/value tensors for efficient autoregressive generation |
 | Sampling | Temperature, top-p, repetition penalty |
-| Quantization | BF16, int8, int4 (self-quantized at load time) |
+| Quantization | Qwen3: BF16, int8, int4 (self-quantized at load time) |
 | Matmul | Rayon multi-threaded with NEON SIMD, or Metal GPU compute shader |
 
 ## Usage
@@ -50,17 +50,16 @@ pyxis /path/to/qwen3-1.7b/ "Hello" --metal
 # Benchmark mode
 pyxis /path/to/qwen3-1.7b/ "Hello" --bench
 
-# zenz GPT-2 GGUF on CPU (Bash/Zsh Unicode escapes for a katakana reading)
+# zenz GPT-2 GGUF on CPU (zsh or Bash 4.2+ Unicode escapes for a katakana reading)
 pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01'
 pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01' --bench
 ```
 
 zenz loads its tokenizer from GGUF metadata; no `tokenizer.json` is needed.
-Its prompt tags are `\u{EE02}` (U+EE02) before optional context, `\u{EE00}`
-(U+EE00) before the katakana reading, and `\u{EE01}` (U+EE01) before the
-converted output. Keep the last 40 characters of context, replace ASCII spaces
-with U+3000, and remove newlines before assembling the prompt. Generation stops
-at the model's context length.
+Its prompt tags are U+EE02 before optional context, U+EE00 before the katakana
+reading, and U+EE01 before the converted output. Keep the last 40 characters of
+context, replace ASCII spaces with U+3000, and remove newlines before assembling
+the prompt. Generation stops at the model's context length.
 
 The zenz-v3.2-small model is licensed under CC-BY-SA 4.0. Model files are not
 distributed in this repository.

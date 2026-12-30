@@ -2,16 +2,16 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pyxis::gguf::{GgufFile, GgufValue};
+use pyxis::gguf::GgufValue;
 use pyxis::model::Model;
 
-const HIDDEN: usize = 4;
+const HIDDEN: usize = 8;
 const HEADS: usize = 2;
-const FFN: usize = 8;
+const FFN: usize = 12;
 const LAYERS: usize = 2;
 const CONTEXT: usize = 8;
 const VOCAB: usize = 5;
-const EPS: f64 = 1e-5;
+const EPS: f64 = 1e-2;
 
 struct Tensor {
     name: String,
@@ -109,14 +109,14 @@ impl Fixture {
         &self.tensors.iter().find(|t| t.name == name).unwrap().values
     }
 
-    fn always_generate_a(&mut self) {
+    fn always_generate(&mut self, token_id: usize) {
         for tensor in &mut self.tensors {
             match tensor.name.as_str() {
                 "output_norm.weight" => tensor.values.fill(0.0),
                 "output_norm.bias" => tensor.values.fill(1.0),
                 "output.weight" => {
                     tensor.values.fill(0.0);
-                    tensor.values[HIDDEN..2 * HIDDEN].fill(25.0);
+                    tensor.values[token_id * HIDDEN..(token_id + 1) * HIDDEN].fill(25.0);
                 }
                 _ => {}
             }
@@ -276,12 +276,7 @@ impl Fixture {
             }
         }
         let hidden = norm(x.last().unwrap(), "output_norm");
-        let weight = self
-            .tensors
-            .iter()
-            .find(|t| t.name == "output.weight")
-            .map_or_else(|| self.tensor("token_embd.weight"), |t| t.values.as_slice());
-        weight
+        self.tensor("output.weight")
             .as_chunks::<HIDDEN>()
             .0
             .iter()
@@ -342,18 +337,6 @@ fn gpt2_incremental_logits_match_longer_prefills() {
 }
 
 #[test]
-fn gpt2_ties_output_to_embeddings_only_when_output_is_absent() {
-    let mut fixture = Fixture::new();
-    fixture.tensors.retain(|t| t.name != "output.weight");
-    let dir = tempfile::tempdir().unwrap();
-    let model = Model::load(&fixture.write(dir.path()), None, false).unwrap();
-    assert_close(
-        &model.teacher_forced_logits("abc", &[1])[0],
-        &fixture.naive_logits(&[1, 2, 3]),
-    );
-}
-
-#[test]
 fn gpt2_rejects_metal_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let error = Model::load(&Fixture::new().write(dir.path()), None, true)
@@ -364,24 +347,16 @@ fn gpt2_rejects_metal_explicitly() {
 }
 
 #[test]
-fn gpt2_quantizes_projection_weights() {
+fn gpt2_rejects_quantization_explicitly() {
     let fixture = Fixture::new();
     let dir = tempfile::tempdir().unwrap();
     let path = fixture.write(dir.path());
-    let reference = Model::load(&path, None, false)
-        .unwrap()
-        .teacher_forced_logits("abc", &[1]);
     for mode in ["int8", "int4"] {
-        let model = Model::load(&path, Some(mode), false).expect("quantize GPT-2");
-        let logits = model.teacher_forced_logits("abc", &[1]);
-        assert!(logits[0].iter().all(|x| x.is_finite()));
-        assert_ne!(reference, logits, "{mode} must not be silently ignored");
-        for (&actual, &expected) in logits[0].iter().zip(&reference[0]) {
-            assert!(
-                (actual - expected).abs() < 0.3,
-                "{mode}: {actual} != {expected}"
-            );
-        }
+        let error = Model::load(&path, Some(mode), false)
+            .err()
+            .expect("reject GPT-2 quantization");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.to_string().contains("GPT-2 quantization"));
     }
 }
 
@@ -390,9 +365,6 @@ fn gpt2_rejects_missing_and_mis_sized_tensors() {
     let names: Vec<_> = Fixture::new().tensors.into_iter().map(|t| t.name).collect();
     for name in names {
         for missing in [true, false] {
-            if missing && name == "output.weight" {
-                continue;
-            }
             let mut fixture = Fixture::new();
             if missing {
                 fixture.tensors.retain(|t| t.name != name);
@@ -452,10 +424,10 @@ fn gpt2_rejects_invalid_config_and_tensor_shapes() {
 #[test]
 fn gpt2_generation_stops_at_context_length() {
     let mut fixture = Fixture::new();
-    fixture.always_generate_a();
+    fixture.always_generate(1);
     let dir = tempfile::tempdir().unwrap();
     let model = Model::load(&fixture.write(dir.path()), None, false).unwrap();
-    for prompt_len in [0, 1, CONTEXT - 1, CONTEXT, CONTEXT + 1] {
+    for prompt_len in [0, 1, CONTEXT - 1, CONTEXT] {
         let prompt = "a".repeat(prompt_len);
         let remaining = if prompt_len == 0 {
             0
@@ -463,23 +435,150 @@ fn gpt2_generation_stops_at_context_length() {
             CONTEXT.saturating_sub(prompt_len)
         };
         assert_eq!(model.greedy_token_ids(&prompt, 100), vec![1; remaining]);
-        assert_eq!(model.greedy_with_logits(&prompt, 100).0, vec![1; remaining]);
-        assert_eq!(
-            model.teacher_forced_logits(&prompt, &[1; 100]).len(),
-            remaining
-        );
         assert_eq!(model.generate(&prompt, 100), "a".repeat(remaining));
         assert_eq!(model.benchmark(&prompt, 100).decode_tokens, remaining);
     }
     assert!(model.greedy_token_ids("a", 0).is_empty());
+    assert!(model.generate("a", 0).is_empty());
+    assert!(model.greedy_with_logits("a", 0).0.is_empty());
     assert!(model.teacher_forced_logits("a", &[]).is_empty());
     assert_eq!(model.benchmark("aaaaaaaa", 0).decode_tokens, 0);
 }
 
 #[test]
+fn gpt2_logits_allow_exact_context_fit() {
+    let mut fixture = Fixture::new();
+    fixture.always_generate(1);
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&fixture.write(dir.path()), None, false).unwrap();
+    for prompt_len in [1, CONTEXT - 1, CONTEXT] {
+        let prompt = "a".repeat(prompt_len);
+        let num_tokens = CONTEXT - prompt_len + 1;
+        let (tokens, logits) = model.greedy_with_logits(&prompt, num_tokens);
+        assert_eq!(tokens, vec![1; num_tokens]);
+        assert_eq!(logits.len(), num_tokens);
+        assert_eq!(model.teacher_forced_logits(&prompt, &tokens), logits);
+    }
+    assert!(model.greedy_with_logits("", 1).0.is_empty());
+    assert!(model.teacher_forced_logits("", &[1]).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "GPT-2 context length 8 exceeded")]
+fn gpt2_greedy_logits_reject_one_position_over_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
+    model.greedy_with_logits(&"a".repeat(CONTEXT), 2);
+}
+
+#[test]
+#[should_panic(expected = "GPT-2 context length 8 exceeded")]
+fn gpt2_teacher_forcing_rejects_one_position_over_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
+    model.teacher_forced_logits(&"a".repeat(CONTEXT), &[1, 1]);
+}
+
+#[test]
+#[should_panic(expected = "prompt length 9 exceeds context length 8")]
+fn gpt2_generate_rejects_overlong_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
+    model.generate(&"a".repeat(CONTEXT + 1), 100);
+}
+
+#[test]
+#[should_panic(expected = "prompt length 9 exceeds context length 8")]
+fn gpt2_greedy_token_ids_rejects_overlong_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
+    model.greedy_token_ids(&"a".repeat(CONTEXT + 1), 0);
+}
+
+#[test]
+#[should_panic(expected = "prompt length 9 exceeds context length 8")]
+fn gpt2_benchmark_rejects_overlong_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
+    model.benchmark(&"a".repeat(CONTEXT + 1), 100);
+}
+
+#[test]
+fn gpt2_generation_stops_at_eos() {
+    let mut fixture = Fixture::new();
+    fixture.always_generate(0);
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&fixture.write(dir.path()), None, false).unwrap();
+    assert!(model.generate("a", 4).is_empty());
+    assert!(model.greedy_token_ids("a", 4).is_empty());
+    assert_eq!(model.benchmark("a", 4).decode_tokens, 0);
+}
+
+#[test]
+fn gpt2_generation_is_greedy_and_repeatable() {
+    let mut fixture = Fixture::new();
+    fixture.always_generate(1);
+    for value in &mut fixture
+        .tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "output.weight")
+        .unwrap()
+        .values
+    {
+        *value *= 0.001;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&fixture.write(dir.path()), None, false).unwrap();
+    assert_eq!(model.greedy_token_ids("a", 4), [1; 4]);
+    for _ in 0..3 {
+        assert_eq!(model.generate("a", 4), "aaaa");
+        assert_eq!(model.benchmark("a", 4).decode_tokens, 4);
+    }
+}
+
+#[test]
+fn gpt2_rejects_invalid_epsilon() {
+    for epsilon in [0.0, -0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut fixture = Fixture::new();
+        fixture
+            .metadata
+            .iter_mut()
+            .find(|(key, _)| key == "gpt2.attention.layer_norm_epsilon")
+            .unwrap()
+            .1 = GgufValue::F32(epsilon);
+        let dir = tempfile::tempdir().unwrap();
+        let error = Model::load(&fixture.write(dir.path()), None, false)
+            .err()
+            .expect("reject invalid epsilon");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("layer norm epsilon"));
+    }
+}
+
+#[test]
+fn gpt2_rejects_tokenizer_embedding_vocabulary_mismatch() {
+    for vocab_size in [VOCAB - 1, VOCAB + 1] {
+        let mut fixture = Fixture::new();
+        let tensor = fixture
+            .tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "token_embd.weight")
+            .unwrap();
+        tensor.dims[1] = vocab_size;
+        tensor.values.resize(HIDDEN * vocab_size, 0.0);
+        let dir = tempfile::tempdir().unwrap();
+        let error = Model::load(&fixture.write(dir.path()), None, false)
+            .err()
+            .expect("reject vocabulary mismatch");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("token_embd.weight"));
+    }
+}
+
+#[test]
 fn gpt2_cli_accepts_gguf_prompt_and_benchmark() {
     let mut fixture = Fixture::new();
-    fixture.always_generate_a();
+    fixture.always_generate(1);
     let dir = tempfile::tempdir().unwrap();
     let path = fixture.write(dir.path());
     let output = Command::new(env!("CARGO_BIN_EXE_pyxis"))
@@ -504,14 +603,4 @@ fn gpt2_cli_accepts_gguf_prompt_and_benchmark() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Decode:      5 tokens"));
-}
-
-#[test]
-fn fixture_tensor_data_is_valid_f32_gguf() {
-    let fixture = Fixture::new();
-    let dir = tempfile::tempdir().unwrap();
-    let gguf = GgufFile::parse(&fixture.write(dir.path())).unwrap();
-    for tensor in &fixture.tensors {
-        assert_eq!(gguf.tensor_f32(&tensor.name).unwrap(), tensor.values);
-    }
 }

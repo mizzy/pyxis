@@ -72,7 +72,7 @@ fn prompt(context: &str, reading: &str) -> String {
     let reading: String = normalize(reading)
         .chars()
         .map(|c| {
-            if ('\u{3041}'..='\u{3096}').contains(&c) {
+            if ('ぁ'..='ゖ').contains(&c) {
                 char::from_u32(c as u32 + 0x60).unwrap()
             } else {
                 c
@@ -249,6 +249,7 @@ fn zenz_matches_llama_cpp_golden() {
         all_differences.max,
         all_differences.mean()
     );
+    assert!(lines > 0, "no golden lines were checked");
     assert!(
         violations.is_empty(),
         "{} golden violations:\n{}",
@@ -259,15 +260,15 @@ fn zenz_matches_llama_cpp_golden() {
 
 #[test]
 fn golden_prompt_normalizes_then_truncates_context_and_shifts_hiragana() {
-    let context = format!("discard{} \n", "\u{96e8}".repeat(39));
+    let context = format!("discard{} \n", "雨".repeat(39));
     assert_eq!(
-        prompt(&context, "\u{3041}\u{3096} \nA"),
+        prompt(&context, "ぁゖ \nA"),
         format!(
-            "\u{EE02}{}\u{3000}\u{EE00}\u{30a1}\u{30f6}\u{3000}A\u{EE01}",
-            "\u{96e8}".repeat(39)
+            "\u{EE02}{}\u{3000}\u{EE00}ァヶ\u{3000}A\u{EE01}",
+            "雨".repeat(39)
         )
     );
-    assert_eq!(prompt("\n", "\u{3042}"), "\u{EE00}\u{30a2}\u{EE01}");
+    assert_eq!(prompt("\n", "あ"), "\u{EE00}ア\u{EE01}");
 }
 
 #[test]
