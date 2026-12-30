@@ -18,7 +18,6 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
-const QWEN3_EOS_TOKEN_ID: u32 = 151_645;
 const INT4_BLOCK_SIZE: usize = 32;
 
 pub struct BenchmarkResult {
@@ -76,7 +75,6 @@ pub struct Model {
     hidden_dim: usize,
     num_layers: usize,
     kv_dim: usize,
-    eos_token_id: u32,
 }
 
 #[derive(Deserialize)]
@@ -280,7 +278,6 @@ impl Model {
             hidden_dim: config.hidden_size,
             num_layers: config.num_hidden_layers,
             kv_dim: config.num_key_value_heads * config.head_dim,
-            eos_token_id: QWEN3_EOS_TOKEN_ID,
         })
     }
 
@@ -386,7 +383,7 @@ impl Model {
         let mut next_token_id = crate::output_head::argmax(&logits) as u32;
 
         for _ in 0..max_tokens {
-            if next_token_id == self.eos_token_id {
+            if next_token_id == self.tokenizer.eos_token_id() {
                 break;
             }
 
@@ -413,7 +410,7 @@ impl Model {
         let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
         for _ in 0..max_tokens {
-            if next_token_id == self.eos_token_id {
+            if next_token_id == self.tokenizer.eos_token_id() {
                 break;
             }
 
@@ -476,7 +473,7 @@ impl Model {
             sampler_time_ms += elapsed_ms(sampler_start);
 
             for _ in 0..max_tokens {
-                if next_token_id == self.eos_token_id {
+                if next_token_id == self.tokenizer.eos_token_id() {
                     break;
                 }
 
