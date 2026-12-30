@@ -334,27 +334,22 @@ impl GgufFile {
         let byte_len = checked_byte_len(n_blocks, bytes_per_block)?;
         let bytes = self.tensor_bytes(start, byte_len)?;
 
-        let mut result = vec![0.0; n_elements];
-        for (block, output) in bytes
-            .chunks_exact(bytes_per_block)
-            .zip(result.chunks_exact_mut(block_size))
-        {
+        let mut result = Vec::with_capacity(n_elements);
+        for block in bytes.chunks_exact(bytes_per_block) {
             let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
-            for h in 0..2 {
-                let ql = &block[h * 64..][..64];
-                let qh = &block[128 + h * 32..][..32];
-                let scales = &block[192 + h * 8..][..8];
-                let y = &mut output[h * 128..][..128];
+            let ql = &block[..128];
+            let qh = &block[128..192];
+            let scales = &block[192..208];
 
-                for (l, &high) in qh.iter().enumerate() {
-                    let q1 = ((ql[l] & 0x0f) | ((high & 3) << 4)) as i8 - 32;
-                    let q2 = ((ql[l + 32] & 0x0f) | (((high >> 2) & 3) << 4)) as i8 - 32;
-                    let q3 = ((ql[l] >> 4) | (((high >> 4) & 3) << 4)) as i8 - 32;
-                    let q4 = ((ql[l + 32] >> 4) | (((high >> 6) & 3) << 4)) as i8 - 32;
-                    y[l] = d * (scales[l / 16] as i8 as f32) * f32::from(q1);
-                    y[l + 32] = d * (scales[2 + l / 16] as i8 as f32) * f32::from(q2);
-                    y[l + 64] = d * (scales[4 + l / 16] as i8 as f32) * f32::from(q3);
-                    y[l + 96] = d * (scales[6 + l / 16] as i8 as f32) * f32::from(q4);
+            for j in 0..8 {
+                let half = j / 4;
+                let group = j % 4;
+                for l in 0..32 {
+                    let low = (ql[half * 64 + (group % 2) * 32 + l] >> (4 * (group / 2))) & 0x0f;
+                    let high = (qh[half * 32 + l] >> (2 * group)) & 3;
+                    let quant = (low | (high << 4)) as i8 - 32;
+                    let scale = d * f32::from(scales[j * 2 + l / 16] as i8);
+                    result.push(scale * f32::from(quant));
                 }
             }
         }
