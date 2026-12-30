@@ -28,22 +28,16 @@ fn qwen3_scores(use_metal: bool) {
     let mut prompt = model.prompt(PROMPT).unwrap();
     let scores = prompt.score(CANDIDATES).unwrap();
     let backend = if use_metal { "Metal" } else { "CPU" };
-    let mut max_abs = 0.0_f64;
-    let mut max_per_token = 0.0_f64;
-    let mut compare = |candidate: &str, actual: f64| {
+    let compare = |candidate: &str, actual: f64| {
         let expected = teacher_forced_score(&model, &tokenizer, PROMPT, candidate);
         let count = tokenizer.encode(candidate).len() + 1;
         let difference = (actual - expected).abs();
-        max_abs = max_abs.max(difference);
-        max_per_token = max_per_token.max(difference / count as f64);
         eprintln!(
-            "Qwen3 {backend} scoring vs teacher forcing: predictions={count}, |difference|={difference:.9e}, per token={:.9e}",
-            difference / count as f64,
+            "Qwen3 {backend} scoring vs teacher forcing: predictions={count}, |difference|={difference:.9e}"
         );
-        // CPU arithmetic is unchanged. Metal uses batched kernels instead of mat-vecs.
-        // Pending measurement on a Metal device, allow 1e-3 per prediction: slightly above
-        // 2D for D=4.067421e-4 in output_tolerance.rs (log-softmax can amplify by 2).
-        let tolerance = if use_metal { 1e-3 * count as f64 } else { 1e-5 };
+        // On Apple M4 Max with Qwen3-1.7B Q8_0, short candidates matched exactly;
+        // an 81-prediction candidate differed by 1.14e-5 total (1.4e-7 per prediction).
+        let tolerance = if use_metal { 1e-5 * count as f64 } else { 1e-5 };
         assert!(
             difference <= tolerance,
             "{backend}: {difference:e} > {tolerance:e}"
@@ -77,9 +71,6 @@ fn qwen3_scores(use_metal: bool) {
         assert_eq!(prompt.score(&[&long]).unwrap(), [grown[1]]);
         assert_eq!(prompt.score(CANDIDATES).unwrap(), scores);
     }
-    eprintln!(
-        "Qwen3 {backend} scoring maximum: |difference|={max_abs:.9e}, per token={max_per_token:.9e}"
-    );
 }
 
 #[test]

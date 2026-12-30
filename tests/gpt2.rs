@@ -640,8 +640,6 @@ fn gpt2_prompt_scores_match_teacher_forcing_and_reuse_the_cache() {
         prompt.score(&reordered).unwrap(),
         [actual[3], actual[1], actual[0], actual[2]]
     );
-    assert!(prompt.score(&["c", ""]).is_err());
-    assert!(prompt.score(&["c", "abcdabc"]).is_err());
     assert!(prompt.score(&[]).unwrap().is_empty());
     assert_eq!(prompt.score(&candidates).unwrap(), actual);
     for (&candidate, score) in candidates.iter().zip(actual) {
@@ -691,7 +689,7 @@ fn gpt2_prompt_scoring_validates_inputs_without_disclosing_text() {
 }
 
 #[test]
-fn gpt2_prompt_scoring_passes_text_through_and_tokenizes_separately() {
+fn gpt2_prompt_scoring_preserves_whitespace_and_tokenizes_separately() {
     let mut fixture = Fixture::new();
     let GgufValue::Array(tokens) = &mut fixture
         .metadata
@@ -702,6 +700,7 @@ fn gpt2_prompt_scoring_passes_text_through_and_tokenizes_separately() {
     else {
         unreachable!()
     };
+    tokens[3] = GgufValue::String("Ġ".to_owned());
     tokens[4] = GgufValue::String("ab".to_owned());
     fixture
         .metadata
@@ -715,9 +714,15 @@ fn gpt2_prompt_scoring_passes_text_through_and_tokenizes_separately() {
     let tokenizer =
         PyxisTokenizer::from_gguf(&pyxis::gguf::GgufFile::parse(&path).unwrap()).unwrap();
     assert_eq!(tokenizer.encode("ab"), [4]);
+    assert_eq!(tokenizer.encode(" ab "), [3, 4, 3]);
     let mut prompt = model.prompt("a").unwrap();
-    let actual = prompt.score(&["b", " ab "]).unwrap();
-    for (&candidate, score) in ["b", " ab "].iter().zip(actual) {
+    let candidates = ["b", " ab ", "ab"];
+    let actual = prompt.score(&candidates).unwrap();
+    assert_ne!(
+        actual[1], actual[2],
+        "candidate whitespace must not be trimmed"
+    );
+    for (&candidate, score) in candidates.iter().zip(actual) {
         let expected = common::teacher_forced_score(&model, &tokenizer, "a", candidate);
         assert!((score - expected).abs() < 1e-5);
     }
@@ -736,9 +741,6 @@ fn gpt2_prompt_scoring_includes_eos_at_the_context_boundary() {
     // Eight predictions: seven candidate tokens and EOS; EOS is scored, never fed.
     let expected = -200.0 - CONTEXT as f64 * (1.0 + 4.0 * (-200.0_f64).exp()).ln();
     assert!((score - expected).abs() < 1e-10, "{score} != {expected}");
-    let error = prompt.score(&[&"a".repeat(CONTEXT)]).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_eq!(prompt.score(&[&fits]).unwrap(), [score]);
 }
 
 #[test]

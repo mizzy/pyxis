@@ -193,25 +193,6 @@ impl MetalForward {
         }
     }
 
-    #[cfg(test)]
-    fn prefill(
-        &self,
-        transformer: &Transformer,
-        output_head: &OutputHead,
-        embeddings: &[f32],
-        capacity: usize,
-    ) -> (MetalDecodeState, Vec<f32>) {
-        let mut state = self.new_state(capacity);
-        let logits = self.forward(
-            transformer,
-            output_head,
-            &mut state,
-            embeddings,
-            LogitRows::Last,
-        );
-        (state, logits)
-    }
-
     /// Appends several positions to the initialized prefix in one GPU submission.
     /// Prompts compute only the last position's logits; continuations compute every row.
     pub(crate) fn forward(
@@ -592,6 +573,24 @@ mod tests {
     const INTERMEDIATE: usize = 96;
     const VOCAB_SIZE: usize = 37;
 
+    fn prefill(
+        forward: &MetalForward,
+        transformer: &Transformer,
+        output_head: &OutputHead,
+        embeddings: &[f32],
+        capacity: usize,
+    ) -> (MetalDecodeState, Vec<f32>) {
+        let mut state = forward.new_state(capacity);
+        let logits = forward.forward(
+            transformer,
+            output_head,
+            &mut state,
+            embeddings,
+            LogitRows::Last,
+        );
+        (state, logits)
+    }
+
     fn random_values(count: usize, seed: &mut u64) -> Vec<f32> {
         (0..count)
             .map(|_| {
@@ -689,14 +688,14 @@ mod tests {
         let mut seed = 173;
         let prompt = random_values(3 * HIDDEN_DIM, &mut seed);
         let candidate = random_values(5 * HIDDEN_DIM, &mut seed);
-        let (mut reference, _) = forward.prefill(&transformer, &head, &prompt, 8);
+        let (mut reference, _) = prefill(&forward, &transformer, &head, &prompt, 8);
         let expected: Vec<_> = candidate
             .as_chunks::<HIDDEN_DIM>()
             .0
             .iter()
             .flat_map(|row| forward.decode(&transformer, &head, &mut reference, row))
             .collect();
-        let (mut state, _) = forward.prefill(&transformer, &head, &prompt, 8);
+        let (mut state, _) = prefill(&forward, &transformer, &head, &prompt, 8);
         let prefix: Vec<_> = state
             .caches
             .iter()
@@ -763,7 +762,7 @@ mod tests {
         let expected = output_head.logits(&hidden[(prompt_len - 1) * HIDDEN_DIM..]);
 
         let (mut state, actual) =
-            forward.prefill(&transformer, &output_head, &embeddings, capacity);
+            prefill(&forward, &transformer, &output_head, &embeddings, capacity);
         assert_eq!(state.len(), prompt_len);
         let max_abs = max_abs_difference(&actual, &expected);
         eprintln!("Metal prefill vs per-op: max abs logit difference = {max_abs:.9e}");

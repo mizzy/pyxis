@@ -4,11 +4,15 @@ use rayon::prelude::*;
 use std::io;
 use std::sync::Arc;
 
+/// Candidate positions allocated up front on Metal; a longer candidate recomputes
+/// the prompt once to grow the cache.
 const METAL_HEADROOM: usize = 64;
 
 /// A cached prompt bound to its model, reusable for scoring independent continuations.
 ///
-/// Prompt and candidate text are passed through unchanged and tokenized separately.
+/// Prompt and candidate text are not normalized or trimmed, and are tokenized separately.
+/// Bytes the vocabulary cannot represent are ignored by the tokenizer (for zenz,
+/// ASCII space and newline).
 /// No separator or chat template is added. Each score includes the candidate's tokens
 /// followed by the tokenizer's end token.
 ///
@@ -50,8 +54,9 @@ impl Prompt {
     /// Returns summed log-probabilities, including the end token, in input order.
     /// An empty list returns an empty vector. Empty text, text with no tokens, and
     /// prompt-plus-candidate sequences exceeding the context length are `InvalidInput`.
-    /// All candidates are validated before inference; the cached prompt is preserved
-    /// on both success and error. Nothing is printed.
+    /// All candidates are validated before inference; one invalid candidate fails
+    /// the whole call. The cached prompt is preserved on both success and error.
+    /// Nothing is printed.
     pub fn score(&mut self, candidates: &[&str]) -> io::Result<Vec<f64>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -62,16 +67,11 @@ impl Prompt {
             .map(|(index, text)| {
                 let label = format!("candidate {index}");
                 let tokens = encode(&self.model, text, &label)?;
-                let fits = self
-                    .tokens
-                    .len()
-                    .checked_add(tokens.len())
-                    .is_some_and(|total| {
-                        self.model
-                            .context_length()
-                            .is_none_or(|limit| total <= limit)
-                    });
-                if !fits {
+                if self
+                    .model
+                    .context_length()
+                    .is_some_and(|limit| self.tokens.len() + tokens.len() > limit)
+                {
                     return Err(invalid_input(format!("{label} exceeds context length")));
                 }
                 Ok(tokens)
@@ -91,6 +91,9 @@ impl Prompt {
         let eos = self.model.tokenizer().eos_token_id();
         let mut scores = Vec::with_capacity(candidates.len());
         for tokens in candidates {
+            // ponytail: All logit rows of a candidate are held at once (about 0.6 MB
+            // per token for Qwen3). Run the output head in chunks if candidates of
+            // thousands of tokens are ever needed.
             let logits = self.model.forward_tokens(
                 &tokens,
                 self.tokens.len(),

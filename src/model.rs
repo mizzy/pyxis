@@ -450,19 +450,8 @@ impl Model {
         KvCache::new(self.num_layers, self.kv_dim)
     }
 
-    /// Caches `text` once for scoring continuations. Text is tokenized as supplied,
-    /// separately from each candidate. The returned handle owns a clone of this `Arc`.
-    ///
-    /// ```no_run
-    /// # use std::{io, path::Path, sync::Arc};
-    /// # use pyxis::model::Model;
-    /// # fn main() -> io::Result<()> {
-    /// let model = Arc::new(Model::load(Path::new("model.gguf"), None, false)?);
-    /// let mut prompt = model.prompt("日本の首都は")?;
-    /// let scores = prompt.score(&["東京", "京都"])?;
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Caches `text` for scoring continuations. See [`Prompt`] for details and an example.
+    /// The returned handle owns a clone of this `Arc`.
     pub fn prompt(self: &Arc<Self>, text: &str) -> io::Result<Prompt> {
         Prompt::new(Arc::clone(self), text)
     }
@@ -476,41 +465,21 @@ impl Model {
     }
 
     fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
-        let embedding = self.embedding.lookup(token_id as usize);
-        match (&self.network, cache) {
-            (
-                Network::Qwen3 {
-                    transformer,
-                    #[cfg(target_os = "macos")]
-                        metal: None,
-                    ..
-                },
-                DecodeCache::Cpu(cache),
-            ) => {
-                let mut x = embedding.to_vec();
-                transformer.forward(&mut x, 1, start_pos, cache);
-                self.output_head.logits(&x)
-            }
-            (Network::Gpt2(gpt2), DecodeCache::Cpu(cache)) => {
-                let mut x = embedding.to_vec();
-                gpt2.forward(&mut x, 1, start_pos, cache);
-                self.output_head.logits(&x)
-            }
-            #[cfg(target_os = "macos")]
-            (
-                Network::Qwen3 {
-                    transformer,
-                    metal: Some(forward),
-                    ..
-                },
-                DecodeCache::Metal(state),
-            ) => {
-                assert_eq!(state.len(), start_pos);
-                forward.decode(transformer, &self.output_head, state, embedding)
-            }
-            #[cfg(target_os = "macos")]
-            _ => panic!("decode cache does not match network backend"),
+        #[cfg(target_os = "macos")]
+        if let (
+            Network::Qwen3 {
+                transformer,
+                metal: Some(forward),
+                ..
+            },
+            DecodeCache::Metal(state),
+        ) = (&self.network, &mut *cache)
+        {
+            assert_eq!(state.len(), start_pos);
+            let embedding = self.embedding.lookup(token_id as usize);
+            return forward.decode(transformer, &self.output_head, state, embedding);
         }
+        self.forward_tokens(&[token_id], start_pos, cache, LogitRows::Last)
     }
 
     /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
