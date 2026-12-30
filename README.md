@@ -20,7 +20,7 @@ vocabulary).
 | Component | Description |
 |-----------|-------------|
 | Safetensors parser | Read model weights from HuggingFace safetensors format |
-| GGUF parser | Read model weights from GGUF format |
+| GGUF parser | Read model weights from GGUF format, including Q5_K/Q6_K tensors dequantized to F32 at load time |
 | Tensor operations | Matrix multiply, softmax, RMSNorm, RoPE, SiLU |
 | Transformer block | Self-attention + FFN, repeated per layer |
 | KV cache | Cache past key/value tensors for efficient autoregressive generation |
