@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use pyxis::gguf::GgufFile;
 use pyxis::model::Model;
@@ -94,12 +95,6 @@ fn prompt(context: &str, reading: &str) -> String {
     prompt
 }
 
-fn log_probability(logits: &[f32], token: u32) -> f64 {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let sum: f64 = logits.iter().map(|&x| (f64::from(x) - max).exp()).sum();
-    f64::from(logits[token as usize]) - max - sum.ln()
-}
-
 #[derive(Default)]
 struct Differences {
     count: usize,
@@ -140,7 +135,8 @@ fn zenz_matches_llama_cpp_golden() {
         .unwrap_or(usize::MAX);
     let gguf = GgufFile::parse(Path::new(&model_path)).expect("parse zenz GGUF");
     let tokenizer = PyxisTokenizer::from_gguf(&gguf).expect("build zenz tokenizer");
-    let model = Model::load(Path::new(&model_path), None, false).expect("load zenz on CPU");
+    let model =
+        Arc::new(Model::load(Path::new(&model_path), None, false).expect("load zenz on CPU"));
     let tsv = std::fs::read_to_string(golden_path).expect("read golden TSV");
     let mut violations = Vec::new();
     let mut lines = 0;
@@ -164,11 +160,27 @@ fn zenz_matches_llama_cpp_golden() {
             }
         };
         let prompt = prompt(line.context, line.reading);
-        let mut actual_scores = Vec::new();
+        let texts: Vec<_> = line
+            .candidates
+            .iter()
+            .map(|candidate| normalize(candidate.text))
+            .collect();
+        let candidates: Vec<_> = texts.iter().map(String::as_str).collect();
+        // The TSV token count excludes EOS; Prompt::score includes EOS in its score.
+        let actual_scores = match model
+            .prompt(&prompt)
+            .and_then(|mut prompt| prompt.score(&candidates))
+        {
+            Ok(scores) => scores,
+            Err(error) => {
+                violations.push(format!("line {line_number}: {error}"));
+                continue;
+            }
+        };
         let mut reference_top = 0;
         for (candidate_index, candidate) in line.candidates.iter().enumerate() {
-            let text = normalize(candidate.text);
-            let mut tokens = tokenizer.encode(&text);
+            let text = &texts[candidate_index];
+            let tokens = tokenizer.encode(text);
             if tokens.len() != candidate.token_count {
                 violations.push(format!(
                     "line {line_number}, {text:?}: token count {} != llama.cpp {}",
@@ -176,27 +188,12 @@ fn zenz_matches_llama_cpp_golden() {
                     candidate.token_count
                 ));
             }
-            // The TSV token count excludes EOS; its score includes EOS.
-            tokens.push(tokenizer.eos_token_id());
-            let logits = model.teacher_forced_logits(&prompt, &tokens);
-            let score = if logits.len() == tokens.len() {
-                logits
-                    .iter()
-                    .zip(&tokens)
-                    .map(|(logits, &token)| log_probability(logits, token))
-                    .sum()
-            } else {
-                violations.push(format!(
-                    "line {line_number}, {text:?}: candidate exceeds context length"
-                ));
-                f64::NEG_INFINITY
-            };
+            let score = actual_scores[candidate_index];
             if !score.is_finite() {
                 violations.push(format!(
                     "line {line_number}, {text:?}: non-finite score {score}"
                 ));
             }
-            actual_scores.push(score);
             all_differences.add((score - candidate.score).abs());
             if candidate.score > line.candidates[reference_top].score {
                 reference_top = candidate_index;
@@ -278,9 +275,4 @@ fn golden_tsv_parses_candidate_text_containing_equals() {
     assert_eq!(line.candidates[0].score, -1.25);
     assert_eq!(line.candidates[0].token_count, 3);
     assert!(parse_line("\treading\tanswer\tkind\t2\ta=-1=1\tgreedy").is_err());
-}
-
-#[test]
-fn golden_log_probability_is_stable_for_large_logits() {
-    assert!((log_probability(&[1000.0, 1000.0], 1) + 2.0_f64.ln()).abs() < 1e-12);
 }

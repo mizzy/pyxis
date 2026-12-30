@@ -15,6 +15,7 @@ pub mod metal_kernels;
 pub mod metal_matmul;
 pub mod model;
 pub mod output_head;
+pub mod prompt;
 pub mod rmsnorm;
 pub mod safetensors;
 pub mod sampler;

@@ -1,6 +1,12 @@
 use crate::matmul::matmul;
 use crate::weights::Weights;
 
+#[derive(Clone, Copy)]
+pub(crate) enum LogitRows {
+    Last,
+    All,
+}
+
 pub struct OutputHead {
     weight: Weights,
     vocab_size: usize,
@@ -20,6 +26,10 @@ impl OutputHead {
 
     pub fn logits(&self, hidden_state: &[f32]) -> Vec<f32> {
         assert_eq!(hidden_state.len(), self.hidden_dim);
+        self.logits_for_rows(hidden_state)
+    }
+
+    pub(crate) fn logits_for_rows(&self, hidden_state: &[f32]) -> Vec<f32> {
         matmul(hidden_state, &self.weight, self.vocab_size, self.hidden_dim)
     }
 
@@ -73,6 +83,19 @@ mod tests {
         let logits = output_head.logits(&[1.0, 2.0, 3.0]);
 
         assert_eq!(logits.len(), 4);
+    }
+
+    #[test]
+    fn logits_for_rows_matches_individual_rows() {
+        let head = OutputHead::new(vec![1.0, 0.5, -1.0, 2.0, 1.0, 0.0].into(), 3, 2);
+        let hidden = [1.0, -2.0, 3.0, 4.0, -5.0, 6.0];
+        let expected: Vec<_> = hidden
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|row| head.logits(row))
+            .collect();
+        assert_eq!(head.logits_for_rows(&hidden), expected);
     }
 
     #[test]

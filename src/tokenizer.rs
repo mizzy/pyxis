@@ -93,7 +93,14 @@ impl PyxisTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        self.inner.encode(text, false).unwrap().get_ids().to_vec()
+        self.try_encode(text).unwrap()
+    }
+
+    pub(crate) fn try_encode(&self, text: &str) -> io::Result<Vec<u32>> {
+        self.inner
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(io::Error::other)
     }
 
     pub fn decode(&self, token_ids: &[u32]) -> String {

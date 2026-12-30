@@ -1,5 +1,5 @@
 use crate::output_head::argmax;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_RNG_SEED: u64 = 42;
 
@@ -7,7 +7,7 @@ pub struct Sampler {
     temperature: f32,
     top_p: f32,
     repetition_penalty: f32,
-    rng_state: Cell<u64>,
+    rng_state: AtomicU64,
 }
 
 impl Sampler {
@@ -16,7 +16,7 @@ impl Sampler {
             temperature,
             top_p,
             repetition_penalty,
-            rng_state: Cell::new(DEFAULT_RNG_SEED),
+            rng_state: AtomicU64::new(DEFAULT_RNG_SEED),
         }
     }
 
@@ -123,8 +123,8 @@ impl Sampler {
     }
 
     fn next_random_f32(&self) -> f32 {
-        let next = xorshift64(self.rng_state.get());
-        self.rng_state.set(next);
+        let next = xorshift64(self.rng_state.load(Ordering::Relaxed));
+        self.rng_state.store(next, Ordering::Relaxed);
         (next as f32) / (u64::MAX as f32)
     }
 
@@ -204,8 +204,8 @@ mod tests {
     fn assert_matches_reference(logits: &[f32], top_p: f32, seed: u64) {
         let sampler = Sampler::new(1.0, top_p, 1.0);
         let reference = Sampler::new(1.0, top_p, 1.0);
-        sampler.rng_state.set(seed);
-        reference.rng_state.set(seed);
+        sampler.rng_state.store(seed, Ordering::Relaxed);
+        reference.rng_state.store(seed, Ordering::Relaxed);
         let mut actual_logits = logits.to_vec();
         let mut reference_logits = logits.to_vec();
 
@@ -216,7 +216,26 @@ mod tests {
                 "len={}, top_p={top_p}, seed={seed}, draw={draw}",
                 logits.len()
             );
-            assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+            assert_eq!(
+                sampler.rng_state.load(Ordering::Relaxed),
+                reference.rng_state.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_rng_keeps_its_recorded_sequence() {
+        let sampler = Sampler::new(1.0, 1.0, 1.0);
+        for state in [
+            45_454_805_674,
+            11_532_217_803_599_905_471,
+            10_021_416_941_527_320_954,
+            2_899_061_411_254_629_736,
+            5_661_411_637_479_084_162,
+            10_094_803_945_545_275_427,
+        ] {
+            assert_eq!(sampler.next_random_f32(), state as f32 / u64::MAX as f32);
+            assert_eq!(sampler.rng_state.load(Ordering::Relaxed), state);
         }
     }
 
@@ -342,8 +361,8 @@ mod tests {
                 for seed in [0, 1, DEFAULT_RNG_SEED, u64::MAX] {
                     let sampler = Sampler::new(temperature, top_p, 1.0);
                     let reference = Sampler::new(temperature, top_p, 1.0);
-                    sampler.rng_state.set(seed);
-                    reference.rng_state.set(seed);
+                    sampler.rng_state.store(seed, Ordering::Relaxed);
+                    reference.rng_state.store(seed, Ordering::Relaxed);
 
                     for draw in 0..5 {
                         let mut actual_logits = logits.clone();
@@ -358,7 +377,10 @@ mod tests {
                             "temperature={temperature}, top_p={top_p}, seed={seed}, draw={draw}"
                         );
                         assert_eq!(actual_logits, reference_logits);
-                        assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+                        assert_eq!(
+                            sampler.rng_state.load(Ordering::Relaxed),
+                            reference.rng_state.load(Ordering::Relaxed)
+                        );
                     }
                 }
             }
@@ -470,7 +492,10 @@ mod tests {
             }));
 
             assert_eq!(actual.ok(), expected.ok(), "logits={logits:?}");
-            assert_eq!(sampler.rng_state.get(), reference.rng_state.get());
+            assert_eq!(
+                sampler.rng_state.load(Ordering::Relaxed),
+                reference.rng_state.load(Ordering::Relaxed)
+            );
         }
     }
 }
