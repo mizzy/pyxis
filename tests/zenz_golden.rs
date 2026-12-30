@@ -134,6 +134,9 @@ fn latency_percentiles(milliseconds: &mut [f64]) -> (f64, f64) {
     (median, p95)
 }
 
+/// Set `PYXIS_ZENZ_GGUF` and `PYXIS_ZENZ_GOLDEN`; optionally set
+/// `PYXIS_ZENZ_METAL=1` and `PYXIS_ZENZ_GOLDEN_LINES=N`. Run with
+/// `cargo test --release --test zenz_golden -- --ignored --nocapture`.
 #[test]
 #[ignore = "requires PYXIS_ZENZ_GGUF and PYXIS_ZENZ_GOLDEN"]
 fn zenz_matches_llama_cpp_golden() {
@@ -152,20 +155,9 @@ fn zenz_matches_llama_cpp_golden() {
     let gguf = GgufFile::parse(Path::new(&model_path)).expect("parse zenz GGUF");
     let tokenizer = PyxisTokenizer::from_gguf(&gguf).expect("build zenz tokenizer");
     let use_metal = std::env::var("PYXIS_ZENZ_METAL").is_ok_and(|value| value == "1");
-    #[cfg(target_os = "macos")]
-    if use_metal {
-        assert!(
-            pyxis::matmul::get_metal_ref().is_some(),
-            "PYXIS_ZENZ_METAL=1 requires a Metal device"
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    assert!(
-        !use_metal,
-        "PYXIS_ZENZ_METAL=1 requires macOS with a Metal device"
-    );
     let backend = if use_metal { "Metal" } else { "CPU" };
     let model = Arc::new(Model::load(Path::new(&model_path), None, use_metal).expect("load zenz"));
+    assert_eq!(model.uses_metal(), use_metal);
     let tsv = std::fs::read_to_string(golden_path).expect("read golden TSV");
     let mut violations = Vec::new();
     let mut lines = 0;
@@ -220,11 +212,6 @@ fn zenz_matches_llama_cpp_golden() {
             }
         };
         latencies.push(latency_ms);
-        eprintln!(
-            "line {line_number}: {backend} prompt + score {:.3} ms, candidates={}",
-            latency_ms,
-            candidates.len()
-        );
         let mut reference_top = 0;
         for (candidate_index, candidate) in line.candidates.iter().enumerate() {
             let text = &texts[candidate_index];

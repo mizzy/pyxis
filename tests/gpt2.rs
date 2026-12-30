@@ -351,17 +351,16 @@ fn gpt2_metal_request_loads_and_falls_back_without_a_device() {
     let path = Fixture::new().write(dir.path());
     let model = Model::load(&path, None, true).expect("load GPT-2 with Metal requested");
     let cpu = Model::load(&path, None, false).unwrap();
+    assert!(!cpu.uses_metal());
+    #[cfg(target_os = "macos")]
+    assert_eq!(model.uses_metal(), pyxis::matmul::get_metal_ref().is_some());
+    #[cfg(not(target_os = "macos"))]
+    assert!(!model.uses_metal());
     // This fixture's matrix input widths are not multiples of 32, so both use F32.
-    for (actual, expected) in model
-        .teacher_forced_logits("ab", &[3, 4, 1])
-        .iter()
-        .zip(cpu.teacher_forced_logits("ab", &[3, 4, 1]))
-    {
-        assert_close(
-            actual,
-            &expected.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
-        );
-    }
+    assert_metal_logits(
+        &model.teacher_forced_logits("ab", &[3, 4, 1]),
+        &cpu.teacher_forced_logits("ab", &[3, 4, 1]),
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -378,6 +377,7 @@ fn metal_available() -> bool {
 fn equal_weight_models(mut fixture: Fixture) -> (Arc<Model>, Arc<Model>) {
     let gpu_dir = tempfile::tempdir().unwrap();
     let gpu = Arc::new(Model::load(&fixture.write(gpu_dir.path()), None, true).unwrap());
+    assert!(gpu.uses_metal());
     // The CPU reference uses F32 representations of exactly the same int8 values.
     // Embeddings and matrices whose input width is not divisible by 32 stay untouched.
     for tensor in &mut fixture.tensors {
@@ -405,10 +405,10 @@ fn equal_weight_models(mut fixture: Fixture) -> (Arc<Model>, Arc<Model>) {
     }
     let cpu_dir = tempfile::tempdir().unwrap();
     let cpu = Arc::new(Model::load(&fixture.write(cpu_dir.path()), None, false).unwrap());
+    assert!(!cpu.uses_metal());
     (cpu, gpu)
 }
 
-#[cfg(target_os = "macos")]
 fn assert_metal_logits(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
     assert_eq!(actual.len(), expected.len());
     let mut maximum = 0.0_f32;
@@ -421,6 +421,40 @@ fn assert_metal_logits(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
     }
     eprintln!("GPT-2 Metal vs equal-weight CPU: max |logit difference|={maximum:.9e}");
     assert!(maximum <= 3e-5, "logit difference {maximum:e}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpt2_metal_prompts_score_concurrently_on_one_model() {
+    if !metal_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = Fixture::with_dimensions(64, 128, 96).write(dir.path());
+    let model = Arc::new(Model::load(&path, None, true).unwrap());
+    assert!(model.uses_metal());
+    let texts = ["a", "ab", "dcab", "bcda"];
+    let long = "abcd".repeat(18);
+    let candidates = ["c", "dcab", long.as_str(), "abcdabcdabcda"];
+    let expected: Vec<_> = texts
+        .iter()
+        .map(|text| model.prompt(text).unwrap().score(&candidates).unwrap())
+        .collect();
+    let barrier = std::sync::Barrier::new(texts.len());
+    std::thread::scope(|scope| {
+        for (text, expected) in texts.iter().zip(&expected) {
+            let model = Arc::clone(&model);
+            let candidates = &candidates;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let mut prompt = model.prompt(text).unwrap();
+                for _ in 0..4 {
+                    assert_eq!(prompt.score(candidates).unwrap(), *expected);
+                }
+            });
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -555,6 +589,7 @@ fn gpt2_metal_generation_stops_at_the_context_limit() {
     fixture.always_generate(1);
     let dir = tempfile::tempdir().unwrap();
     let model = Model::load(&fixture.write(dir.path()), None, true).unwrap();
+    assert!(model.uses_metal());
     for length in [1, CONTEXT - 1, CONTEXT] {
         assert_eq!(
             model.greedy_token_ids(&"a".repeat(length), 100),

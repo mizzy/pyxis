@@ -2,12 +2,13 @@
 //! compute encoder and makes one submission and wait.
 //! Matrix weights remain owned by Transformer/OutputHead and are borrowed through accessors.
 
-use crate::metal_kernels::{MetalKernels, MetalLayerCache, MetalRopeTable};
+use crate::metal_kernels::{MetalKernels, MetalLayerCache, MetalRopeTable, submit_and_wait};
 use crate::metal_matmul::MetalMatmul;
 use crate::output_head::{LogitRows, OutputHead};
 use crate::rmsnorm::RmsNorm;
 use crate::transformer::Transformer;
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLCommandBufferStatus};
+use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
+use std::io;
 use std::mem;
 
 struct MetalNorm {
@@ -202,7 +203,7 @@ impl MetalForward {
         state: &mut MetalDecodeState,
         embeddings: &[f32],
         output_rows: LogitRows,
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         assert!(!embeddings.is_empty());
         assert_eq!(embeddings.len() % self.hidden_dim, 0);
         let rows = embeddings.len() / self.hidden_dim;
@@ -257,9 +258,9 @@ impl MetalForward {
             },
             output,
             output_count,
-        );
+        )?;
         state.len += rows;
-        logits
+        Ok(logits)
     }
 
     pub(crate) fn decode(
@@ -268,7 +269,7 @@ impl MetalForward {
         output_head: &OutputHead,
         state: &mut MetalDecodeState,
         embedding: &[f32],
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         assert!(
             state.len < state.capacity,
             "Metal decode capacity exceeded: cached length {}, capacity {}",
@@ -301,9 +302,9 @@ impl MetalForward {
             },
             &state.logits,
             1,
-        );
+        )?;
         state.len += 1;
-        logits
+        Ok(logits)
     }
 
     /// Encodes into one command buffer, submits it, waits, and reads the output logits.
@@ -312,23 +313,17 @@ impl MetalForward {
         encode: impl FnOnce(&metal::CommandBufferRef),
         logits: &BufferRef,
         rows: usize,
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         objc::rc::autoreleasepool(|| {
             let commands = self.matmul.command_queue().new_command_buffer();
             encode(commands);
-            commands.commit();
-            commands.wait_until_completed();
-            assert_eq!(
-                commands.status(),
-                MTLCommandBufferStatus::Completed,
-                "Metal command buffer failed"
-            );
-        });
+            submit_and_wait(commands)
+        })?;
         // Shared logits are only read after the completion wait above.
-        unsafe {
+        Ok(unsafe {
             std::slice::from_raw_parts(logits.contents().cast::<f32>(), rows * self.vocab_size)
         }
-        .to_vec()
+        .to_vec())
     }
 
     /// All transformer layers for `rows` positions starting at `start_pos`. Their K/V are
@@ -581,13 +576,15 @@ mod tests {
         capacity: usize,
     ) -> (MetalDecodeState, Vec<f32>) {
         let mut state = forward.new_state(capacity);
-        let logits = forward.forward(
-            transformer,
-            output_head,
-            &mut state,
-            embeddings,
-            LogitRows::Last,
-        );
+        let logits = forward
+            .forward(
+                transformer,
+                output_head,
+                &mut state,
+                embeddings,
+                LogitRows::Last,
+            )
+            .unwrap();
         (state, logits)
     }
 
@@ -693,7 +690,11 @@ mod tests {
             .as_chunks::<HIDDEN_DIM>()
             .0
             .iter()
-            .flat_map(|row| forward.decode(&transformer, &head, &mut reference, row))
+            .flat_map(|row| {
+                forward
+                    .decode(&transformer, &head, &mut reference, row)
+                    .unwrap()
+            })
             .collect();
         let (mut state, _) = prefill(&forward, &transformer, &head, &prompt, 8);
         let prefix: Vec<_> = state
@@ -706,13 +707,15 @@ mod tests {
                 )
             })
             .collect();
-        let actual = forward.forward(
-            &transformer,
-            &head,
-            &mut state,
-            &candidate,
-            crate::output_head::LogitRows::All,
-        );
+        let actual = forward
+            .forward(
+                &transformer,
+                &head,
+                &mut state,
+                &candidate,
+                crate::output_head::LogitRows::All,
+            )
+            .unwrap();
         assert_eq!(state.len(), 8);
         assert_eq!(state.capacity(), 8);
         let difference = max_abs_difference(&actual, &expected);
@@ -728,13 +731,15 @@ mod tests {
             assert_eq!(shared_prefix(cache.values(), values.len()), values);
         }
         assert_eq!(
-            forward.forward(
-                &transformer,
-                &head,
-                &mut state,
-                &candidate,
-                crate::output_head::LogitRows::All
-            ),
+            forward
+                .forward(
+                    &transformer,
+                    &head,
+                    &mut state,
+                    &candidate,
+                    crate::output_head::LogitRows::All
+                )
+                .unwrap(),
             actual
         );
     }
@@ -783,7 +788,9 @@ mod tests {
             let mut hidden = embedding.clone();
             transformer.forward(&mut hidden, 1, start_pos, &mut cache);
             let expected = output_head.logits(&hidden);
-            let actual = forward.decode(&transformer, &output_head, &mut state, &embedding);
+            let actual = forward
+                .decode(&transformer, &output_head, &mut state, &embedding)
+                .unwrap();
             let max_abs = max_abs_difference(&actual, &expected);
             eprintln!(
                 "Metal decode vs per-op at position {start_pos}: max abs difference = {max_abs:.9e}"

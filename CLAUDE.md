@@ -74,10 +74,7 @@ cargo clippy -- -D warnings
 Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
 vocabulary), and zenz-v3.2-small (GPT-2: 12 layers, 768 hidden dimensions,
 3072 FFN dimensions, 12 attention heads, 6000-token vocabulary, 1024 positions).
-GPT-2 uses dequantized F32 GGUF tensors as its CPU reference and requantizes
-matrices when loading on Metal. Its generation loops and scoring API respect
-the learned position limit. The Prompt API reuses and truncates the Metal KV
-cache across candidates and grows it by prefilling again when needed.
+GPT-2 generation and scoring respect the learned position limit.
 
 The Qwen3 model files are:
 

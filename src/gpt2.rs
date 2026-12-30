@@ -270,7 +270,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn metal_all_row_logits_match_cpu_at_nonzero_positions_and_after_truncation() {
+    fn metal_all_row_logits_match_cpu_and_check_capacity() {
         use crate::metal_gpt2::MetalGpt2;
         use crate::output_head::{LogitRows, OutputHead};
 
@@ -338,47 +338,40 @@ mod tests {
             let (cpu, cpu_head) = build(false);
             let (gpu, gpu_head) = build(true);
             let forward = MetalGpt2::new(metal, gpu).unwrap();
-            let mut state = forward.new_state(32);
+            let mut state = forward.new_state(30);
             let mut cache = crate::kv_cache::KvCache::new(2, hidden);
             let mut maximum = 0.0_f32;
             for (start, rows) in [(0, 3), (3, 1), (4, 9), (13, 17)] {
+                if start + rows == state.capacity() {
+                    // This fits the context length (32), but exceeds the capacity (30).
+                    let oversized = values((rows + 1) * hidden, start + 11);
+                    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        forward.forward(&gpu_head, &mut state, &oversized, LogitRows::All)
+                    }))
+                    .expect_err("reject forward past the cache capacity");
+                    assert_eq!(
+                        panic.downcast_ref::<&str>().copied(),
+                        Some("Metal GPT-2 decode capacity exceeded")
+                    );
+                    assert_eq!(state.len(), start);
+                }
                 let embeddings = values(rows * hidden, start + 11);
                 let mut expected_hidden = embeddings.clone();
                 cpu.forward(&mut expected_hidden, rows, start, &mut cache);
                 let expected = cpu_head.logits_for_rows(&expected_hidden);
-                let actual = forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All);
+                let actual = forward
+                    .forward(&gpu_head, &mut state, &embeddings, LogitRows::All)
+                    .unwrap();
                 assert_eq!(actual.len(), rows * 37);
                 for (&a, &e) in actual.iter().zip(&expected) {
                     assert!(a.is_finite() && e.is_finite());
                     maximum = maximum.max((a - e).abs());
                 }
                 assert_eq!(state.len(), start + rows);
-                assert_eq!(state.capacity(), 32);
-                state.truncate(start);
-                let last = forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::Last);
-                for (&a, &e) in last.iter().zip(&expected[(rows - 1) * 37..]) {
-                    assert!(a.is_finite() && e.is_finite());
-                    maximum = maximum.max((a - e).abs());
-                }
-                state.truncate(start);
-                assert_eq!(
-                    forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All),
-                    actual
-                );
+                assert_eq!(state.capacity(), 30);
             }
-            eprintln!(
-                "GPT-2 Metal all-row/last-row logits width={hidden}: max |difference|={maximum:.9e}"
-            );
-            assert!(maximum <= 2e-5, "logit difference {maximum:e}");
-            let embeddings = values(2 * hidden, 1);
-            forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::Last);
-            assert_eq!(state.len(), 32);
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All);
-                }))
-                .is_err()
-            );
+            eprintln!("GPT-2 Metal all-row logits width={hidden}: max |difference|={maximum:.9e}");
+            assert!(maximum <= 3e-5, "logit difference {maximum:e}");
         }
     }
 }

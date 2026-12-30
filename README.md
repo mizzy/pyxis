@@ -93,15 +93,9 @@ model's context length return `InvalidInput`. One invalid candidate fails the wh
 call.
 
 Pass `true` as the third argument to `Model::load` to use Metal for GPT-2 or Qwen3.
-If Metal is unavailable, loading falls back to the CPU. GPT-2 prompt prefill,
-decode, and each candidate's batched scoring use one GPU submission per call.
-
-The ignored `zenz_matches_llama_cpp_golden` test accepts `PYXIS_ZENZ_GGUF` and
-`PYXIS_ZENZ_GOLDEN` paths. Run it with `cargo test --release --test zenz_golden
--- --ignored --nocapture`; set `PYXIS_ZENZ_METAL=1` to check Metal with the same
-acceptance criteria. The summary reports median and 95th-percentile latency per
-line for prompt creation plus candidate scoring, including tokenization and
-excluding one warm-up call. `PYXIS_ZENZ_GOLDEN_LINES` limits the number of lines.
+If Metal is unavailable, loading falls back to the CPU; check `Model::uses_metal`
+for the loaded backend. GPT-2 scores differ slightly between Metal and CPU because
+Metal requantizes matrices to int8.
 
 ## Benchmarks
 

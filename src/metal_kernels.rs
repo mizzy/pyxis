@@ -6,7 +6,20 @@
 use crate::attention::rope_cos_sin;
 use metal::*;
 use std::ffi::c_void;
+use std::io;
 use std::mem;
+
+pub(crate) fn submit_and_wait(commands: &CommandBufferRef) -> io::Result<()> {
+    commands.commit();
+    commands.wait_until_completed();
+    let status = commands.status();
+    if status != MTLCommandBufferStatus::Completed {
+        return Err(io::Error::other(format!(
+            "Metal command buffer failed: {status:?}"
+        )));
+    }
+    Ok(())
+}
 
 const SHADER_SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -571,15 +584,7 @@ impl MetalKernels {
         encoder.set_buffer(3, Some(output), 0);
         set_u32(encoder, 4, width);
         set_f32(encoder, 5, eps);
-        encoder.set_threadgroup_memory_length(0, f32_bytes(32));
-        let max_threads = 256.min(self.layernorm.max_total_threads_per_threadgroup());
-        let simd_width = self.layernorm.thread_execution_width();
-        let threads = max_threads / simd_width * simd_width;
-        assert!(threads > 0);
-        encoder.dispatch_thread_groups(
-            MTLSize::new(num_rows as u64, 1, 1),
-            MTLSize::new(threads, 1, 1),
-        );
+        self.dispatch_norm(encoder, &self.layernorm, num_rows);
     }
 
     /// Add the same bias to every row of [num_rows, width], in place.
@@ -653,7 +658,7 @@ impl MetalKernels {
         set_u32(encoder, 2, width);
         set_f32(encoder, 3, eps);
         encoder.set_buffer(4, Some(output), 0);
-        self.dispatch_rmsnorm(encoder, &self.rmsnorm, num_rows);
+        self.dispatch_norm(encoder, &self.rmsnorm, num_rows);
     }
 
     /// Add the residual in place and normalize into separate output storage.
@@ -685,10 +690,10 @@ impl MetalKernels {
         set_f32(encoder, 3, eps);
         encoder.set_buffer(4, Some(output), 0);
         encoder.set_buffer(5, Some(residual), 0);
-        self.dispatch_rmsnorm(encoder, &self.residual_rmsnorm, num_rows);
+        self.dispatch_norm(encoder, &self.residual_rmsnorm, num_rows);
     }
 
-    fn dispatch_rmsnorm(
+    fn dispatch_norm(
         &self,
         encoder: &ComputeCommandEncoderRef,
         pipeline: &ComputePipelineStateRef,
@@ -696,7 +701,7 @@ impl MetalKernels {
     ) {
         // One partial sum per SIMD group; a threadgroup has at most 32 of them.
         encoder.set_threadgroup_memory_length(0, f32_bytes(32));
-        // Use the original RMSNorm geometry for both kernels to preserve reduction order.
+        // Use the original RMSNorm geometry for all norms to preserve reduction order.
         let max_threads = 256.min(self.rmsnorm.max_total_threads_per_threadgroup());
         let simd_width = self.rmsnorm.thread_execution_width();
         let threads = if max_threads < simd_width {

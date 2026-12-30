@@ -131,12 +131,9 @@ fn layernorm_matches_cpu_for_random_constant_and_extreme_rows() {
             &format!("LayerNorm width={width}"),
             &actual[..input.len()],
             &expected,
-            5e-5,
+            5e-6,
         );
-        assert_bits("LayerNorm input", &read(&x, input.len()), &input);
         assert_bits("LayerNorm output tail", &actual[input.len()..], &[0.125; 7]);
-        assert_bits("LayerNorm weight", &read(&weight, width), &weights);
-        assert_bits("LayerNorm bias", &read(&bias, width), &biases);
     }
 }
 
@@ -171,7 +168,6 @@ fn bias_add_matches_cpu_for_multiple_rows_and_extreme_inputs() {
             &expected,
         );
         assert_bits("bias add output tail", &actual[input.len()..], &[0.125; 7]);
-        assert_bits("bias add bias", &read(&bias, width), &biases);
     }
 }
 

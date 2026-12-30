@@ -155,6 +155,9 @@ impl DecodeCache {
 }
 
 impl Model {
+    /// Loads a model, falling back to the CPU if `use_metal` is true but Metal is
+    /// unavailable. Check [`Self::uses_metal`] for the loaded backend. GPT-2 on Metal
+    /// requantizes matrices to int8, so its scores differ slightly from the CPU.
     pub fn load(model_path: &Path, quantize: Option<&str>, use_metal: bool) -> io::Result<Self> {
         let quantization = quantize.map(parse_quantization).transpose()?;
         let (tokenizer, config, tensor_store) = if is_gguf_path(model_path) {
@@ -485,6 +488,21 @@ impl Model {
         })
     }
 
+    /// Returns whether the loaded network runs on Metal.
+    pub fn uses_metal(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                &self.network,
+                Network::Qwen3 { metal: Some(_), .. } | Network::Gpt2Metal(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub fn new_kv_cache(&self) -> KvCache {
         KvCache::new(self.num_layers, self.kv_dim)
     }
@@ -503,7 +521,12 @@ impl Model {
         self.network.context_length()
     }
 
-    fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
+    fn decode_step(
+        &self,
+        token_id: u32,
+        start_pos: usize,
+        cache: &mut DecodeCache,
+    ) -> io::Result<Vec<f32>> {
         #[cfg(target_os = "macos")]
         if let (
             Network::Qwen3 {
@@ -523,7 +546,11 @@ impl Model {
 
     /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
     /// plus the logits for the token after the prompt.
-    pub(crate) fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+    pub(crate) fn prefill(
+        &self,
+        token_ids: &[u32],
+        max_tokens: usize,
+    ) -> io::Result<(DecodeCache, Vec<f32>)> {
         #[cfg(not(target_os = "macos"))]
         let _ = max_tokens;
         let mut cache = match &self.network {
@@ -548,8 +575,8 @@ impl Model {
             }
             _ => DecodeCache::Cpu(self.new_kv_cache()),
         };
-        let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last);
-        (cache, logits)
+        let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last)?;
+        Ok((cache, logits))
     }
 
     /// Runs tokens from `start_pos`, returning row-major logits for every position when
@@ -560,7 +587,7 @@ impl Model {
         start_pos: usize,
         cache: &mut DecodeCache,
         rows: LogitRows,
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         assert!(!token_ids.is_empty());
         let seq_len = token_ids.len();
         let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
@@ -606,7 +633,7 @@ impl Model {
             LogitRows::Last => &x[(seq_len - 1) * self.hidden_dim..],
             LogitRows::All => &x,
         };
-        self.output_head.logits_for_rows(hidden)
+        Ok(self.output_head.logits_for_rows(hidden))
     }
 
     /// Returns the logits that predict each of `forced`, feeding `forced` itself
@@ -617,10 +644,10 @@ impl Model {
         prompt: &str,
         num_tokens: usize,
         forced: Option<&[u32]>,
-    ) -> (Vec<u32>, Vec<Vec<f32>>) {
+    ) -> io::Result<(Vec<u32>, Vec<Vec<f32>>)> {
         let prompt_ids = self.tokenizer.encode(prompt);
         if prompt_ids.is_empty() || num_tokens == 0 {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if let Some(limit) = self.network.context_length() {
             assert!(
@@ -632,7 +659,7 @@ impl Model {
                 prompt_ids.len()
             );
         }
-        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens);
+        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens)?;
         let mut tokens = Vec::with_capacity(num_tokens);
         let mut all_logits = Vec::with_capacity(num_tokens);
         for index in 0..num_tokens {
@@ -642,20 +669,24 @@ impl Model {
             };
             tokens.push(token);
             let next = (index + 1 < num_tokens)
-                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache));
+                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache))
+                .transpose()?;
             all_logits.push(std::mem::replace(&mut logits, next.unwrap_or_default()));
         }
-        (tokens, all_logits)
+        Ok((tokens, all_logits))
     }
 
     /// Greedy decoding that does not stop at EOS, with the logits behind each choice.
     pub fn greedy_with_logits(&self, prompt: &str, num_tokens: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
         self.logits_along(prompt, num_tokens, None)
+            .expect("inference failed")
     }
 
     /// The logits predicting each token of `tokens` when `tokens` follow `prompt`.
     pub fn teacher_forced_logits(&self, prompt: &str, tokens: &[u32]) -> Vec<Vec<f32>> {
-        self.logits_along(prompt, tokens.len(), Some(tokens)).1
+        self.logits_along(prompt, tokens.len(), Some(tokens))
+            .expect("inference failed")
+            .1
     }
 
     /// Generates token IDs using greedy decoding, excluding EOS.
@@ -668,7 +699,9 @@ impl Model {
             return generated_token_ids;
         }
 
-        let (mut decode_cache, logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let mut next_token_id = crate::output_head::argmax(&logits) as u32;
 
         for _ in 0..max_tokens {
@@ -680,7 +713,9 @@ impl Model {
             token_ids.push(next_token_id);
 
             let start_pos = token_ids.len() - 1;
-            let logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            let logits = self
+                .decode_step(next_token_id, start_pos, &mut decode_cache)
+                .expect("inference failed");
             next_token_id = crate::output_head::argmax(&logits) as u32;
         }
 
@@ -696,7 +731,9 @@ impl Model {
             return String::new();
         }
 
-        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, mut logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
         for _ in 0..max_tokens {
@@ -711,7 +748,9 @@ impl Model {
             token_ids.push(next_token_id);
 
             let start_pos = token_ids.len() - 1;
-            let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            let mut logits = self
+                .decode_step(next_token_id, start_pos, &mut decode_cache)
+                .expect("inference failed");
             next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
         }
 
@@ -741,16 +780,20 @@ impl Model {
         // submission after loading pays a one-time cost. The sampler is not used, so the
         // timed run below generates exactly what it would without the warm-up.
         let warmup_start = Instant::now();
-        let (mut warmup_cache, warmup_logits) = self.prefill(&token_ids, 1);
+        let (mut warmup_cache, warmup_logits) =
+            self.prefill(&token_ids, 1).expect("inference failed");
         let warmup_prefill_time_ms = elapsed_ms(warmup_start);
         if max_tokens > 0 {
             let token = crate::output_head::argmax(&warmup_logits) as u32;
-            self.decode_step(token, seq_len, &mut warmup_cache);
+            self.decode_step(token, seq_len, &mut warmup_cache)
+                .expect("inference failed");
         }
 
         // Prefill ends with the first logits and a decode-ready cache.
         let prefill_start = Instant::now();
-        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, mut logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let prefill_time_ms = elapsed_ms(prefill_start);
 
         let mut decode_tokens = 0;
@@ -772,7 +815,9 @@ impl Model {
                 token_ids.push(next_token_id);
 
                 let start_pos = token_ids.len() - 1;
-                let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+                let mut logits = self
+                    .decode_step(next_token_id, start_pos, &mut decode_cache)
+                    .expect("inference failed");
                 let sampler_start = Instant::now();
                 next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
                 sampler_time_ms += elapsed_ms(sampler_start);

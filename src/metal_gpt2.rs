@@ -2,11 +2,12 @@
 //! Embeddings stay on the CPU; matrices, normalization parameters, and biases live on Metal.
 
 use crate::gpt2::{Gpt2, LayerNorm};
-use crate::metal_kernels::{MetalKernels, MetalLayerCache};
+use crate::metal_kernels::{MetalKernels, MetalLayerCache, submit_and_wait};
 use crate::metal_matmul::MetalMatmul;
 use crate::output_head::{LogitRows, OutputHead};
 use crate::weights::Weights;
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLCommandBufferStatus};
+use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
+use std::io;
 use std::mem;
 
 struct MetalLayerNorm {
@@ -186,7 +187,7 @@ impl MetalGpt2 {
         state: &mut MetalGpt2State,
         embeddings: &[f32],
         output_rows: LogitRows,
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         assert!(!embeddings.is_empty());
         assert_eq!(embeddings.len() % self.hidden_dim, 0);
         let rows = embeddings.len() / self.hidden_dim;
@@ -228,7 +229,7 @@ impl MetalGpt2 {
             let commands = self.matmul.command_queue().new_command_buffer();
             let encoder = commands.new_compute_command_encoder();
             self.encode_layers(encoder, a, &state.caches, rows, state.len);
-            if matches!(output_rows, LogitRows::Last) && rows > 1 {
+            let (encoder, input) = if matches!(output_rows, LogitRows::Last) && rows > 1 {
                 encoder.end_encoding();
                 let blit = commands.new_blit_command_encoder();
                 let row_bytes = (self.hidden_dim * mem::size_of::<f32>()) as u64;
@@ -240,41 +241,28 @@ impl MetalGpt2 {
                     row_bytes,
                 );
                 blit.end_encoding();
-                let encoder = commands.new_compute_command_encoder();
-                self.encode_output(
-                    encoder,
-                    &a.projection,
-                    &a.normed,
-                    weight,
-                    &state.logits,
-                    output_count,
-                    vocab_size,
-                );
-                encoder.end_encoding();
+                (commands.new_compute_command_encoder(), &a.projection)
             } else {
-                self.encode_output(
-                    encoder,
-                    &a.hidden,
-                    &a.normed,
-                    weight,
-                    &state.logits,
-                    output_count,
-                    vocab_size,
-                );
-                encoder.end_encoding();
-            }
-            commands.commit();
-            commands.wait_until_completed();
-            assert_eq!(
-                commands.status(),
-                MTLCommandBufferStatus::Completed,
-                "Metal GPT-2 command buffer failed"
+                (encoder, &a.hidden)
+            };
+            self.encode_output(
+                encoder,
+                input,
+                &a.normed,
+                weight,
+                &state.logits,
+                output_count,
+                vocab_size,
             );
-        });
+            encoder.end_encoding();
+            submit_and_wait(commands)
+        })?;
         state.len += rows;
         // Shared output is read only after the completion wait.
-        unsafe { std::slice::from_raw_parts(state.logits.contents().cast::<f32>(), logit_count) }
-            .to_vec()
+        Ok(unsafe {
+            std::slice::from_raw_parts(state.logits.contents().cast::<f32>(), logit_count)
+        }
+        .to_vec())
     }
 
     fn encode_layers(
