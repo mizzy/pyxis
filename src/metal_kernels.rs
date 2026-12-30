@@ -35,6 +35,71 @@ static inline float threadgroup_sum(
     return total;
 }
 
+kernel void layernorm(
+    device const float* input [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint& width [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint3 group_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    uint row = group.x;
+    device const float* x = input + row * width;
+    float sum = 0.0;
+    for (uint i = lane; i < width; i += group_size.x) {
+        sum += x[i];
+    }
+    float mean = threadgroup_sum(sum, partials, simd_lane, simd_group, simd_groups)
+                 / float(width);
+    float variance = 0.0;
+    for (uint i = lane; i < width; i += group_size.x) {
+        float centered = x[i] - mean;
+        variance += centered * centered;
+    }
+    variance = threadgroup_sum(variance, partials, simd_lane, simd_group, simd_groups)
+               / float(width);
+    float factor = 1.0 / precise::sqrt(variance + eps);
+    for (uint i = lane; i < width; i += group_size.x) {
+        output[row * width + i] = (x[i] - mean) * factor * weight[i] + bias[i];
+    }
+}
+
+kernel void bias_add(
+    device float* values [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    constant uint& width [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    values[i] += bias[i % width];
+}
+
+kernel void gelu(
+    device float* values [[buffer(0)]],
+    uint i [[thread_position_in_grid]])
+{
+    float x = values[i];
+    float argument = precise::sqrt(2.0f / 3.14159265358979323846f)
+                     * (x + 0.044715f * x * x * x);
+    // tanh rounds to +/-1 here in f32. Saturate before precise::tanh to avoid
+    // overflow in Metal's exponential-based implementation for large magnitudes.
+    float activation;
+    if (argument >= 10.0f) {
+        activation = 1.0f;
+    } else if (argument <= -10.0f) {
+        activation = -1.0f;
+    } else {
+        activation = precise::tanh(argument);
+    }
+    values[i] = 0.5f * x * (1.0f + activation);
+}
+
 kernel void rmsnorm(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -435,6 +500,9 @@ impl MetalRopeTable {
 }
 
 pub struct MetalKernels {
+    layernorm: ComputePipelineState,
+    bias_add: ComputePipelineState,
+    gelu: ComputePipelineState,
     rmsnorm: ComputePipelineState,
     residual_rmsnorm: ComputePipelineState,
     qk_rmsnorm_rope: ComputePipelineState,
@@ -459,6 +527,9 @@ impl MetalKernels {
             device.new_compute_pipeline_state_with_function(&function)
         };
         Ok(Self {
+            layernorm: pipeline("layernorm")?,
+            bias_add: pipeline("bias_add")?,
+            gelu: pipeline("gelu")?,
             rmsnorm: pipeline("rmsnorm")?,
             residual_rmsnorm: pipeline("residual_rmsnorm")?,
             qk_rmsnorm_rope: pipeline("qk_rmsnorm_rope")?,
@@ -469,6 +540,79 @@ impl MetalKernels {
             silu_mul: pipeline("silu_mul")?,
             residual_add: pipeline("residual_add")?,
         })
+    }
+
+    /// LayerNorm of [num_rows, width], preserving the input in separate output storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_layernorm(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &BufferRef,
+        bias: &BufferRef,
+        output: &BufferRef,
+        num_rows: usize,
+        width: usize,
+        eps: f32,
+    ) {
+        assert!(width > 0);
+        let count = num_rows.checked_mul(width).unwrap();
+        check_buffer(input, count);
+        check_buffer(output, count);
+        check_buffer(weight, width);
+        check_buffer(bias, width);
+        if num_rows == 0 {
+            return;
+        }
+        encoder.set_compute_pipeline_state(&self.layernorm);
+        encoder.set_buffer(0, Some(input), 0);
+        encoder.set_buffer(1, Some(weight), 0);
+        encoder.set_buffer(2, Some(bias), 0);
+        encoder.set_buffer(3, Some(output), 0);
+        set_u32(encoder, 4, width);
+        set_f32(encoder, 5, eps);
+        encoder.set_threadgroup_memory_length(0, f32_bytes(32));
+        let max_threads = 256.min(self.layernorm.max_total_threads_per_threadgroup());
+        let simd_width = self.layernorm.thread_execution_width();
+        let threads = max_threads / simd_width * simd_width;
+        assert!(threads > 0);
+        encoder.dispatch_thread_groups(
+            MTLSize::new(num_rows as u64, 1, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+    }
+
+    /// Add the same bias to every row of [num_rows, width], in place.
+    pub fn encode_bias_add(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        values: &BufferRef,
+        bias: &BufferRef,
+        num_rows: usize,
+        width: usize,
+    ) {
+        assert!(width > 0);
+        let count = num_rows.checked_mul(width).unwrap();
+        check_buffer(values, count);
+        check_buffer(bias, width);
+        encoder.set_compute_pipeline_state(&self.bias_add);
+        encoder.set_buffer(0, Some(values), 0);
+        encoder.set_buffer(1, Some(bias), 0);
+        set_u32(encoder, 2, width);
+        dispatch(encoder, &self.bias_add, count);
+    }
+
+    /// GPT-2's tanh GELU approximation, in place.
+    pub fn encode_gelu(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        values: &BufferRef,
+        count: usize,
+    ) {
+        check_buffer(values, count);
+        encoder.set_compute_pipeline_state(&self.gelu);
+        encoder.set_buffer(0, Some(values), 0);
+        dispatch(encoder, &self.gelu, count);
     }
 
     /// In-place RMSNorm of [num_rows, width]; each row is reduced with simd_sum by one threadgroup.

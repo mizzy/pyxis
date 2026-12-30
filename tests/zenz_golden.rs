@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use pyxis::gguf::GgufFile;
 use pyxis::model::Model;
@@ -118,6 +119,21 @@ impl Differences {
     }
 }
 
+fn latency_percentiles(milliseconds: &mut [f64]) -> (f64, f64) {
+    if milliseconds.is_empty() {
+        return (0.0, 0.0);
+    }
+    milliseconds.sort_unstable_by(f64::total_cmp);
+    let count = milliseconds.len();
+    let median = if count.is_multiple_of(2) {
+        (milliseconds[count / 2 - 1] + milliseconds[count / 2]) / 2.0
+    } else {
+        milliseconds[count / 2]
+    };
+    let p95 = milliseconds[(count * 95).div_ceil(100) - 1];
+    (median, p95)
+}
+
 #[test]
 #[ignore = "requires PYXIS_ZENZ_GGUF and PYXIS_ZENZ_GOLDEN"]
 fn zenz_matches_llama_cpp_golden() {
@@ -135,8 +151,21 @@ fn zenz_matches_llama_cpp_golden() {
         .unwrap_or(usize::MAX);
     let gguf = GgufFile::parse(Path::new(&model_path)).expect("parse zenz GGUF");
     let tokenizer = PyxisTokenizer::from_gguf(&gguf).expect("build zenz tokenizer");
-    let model =
-        Arc::new(Model::load(Path::new(&model_path), None, false).expect("load zenz on CPU"));
+    let use_metal = std::env::var("PYXIS_ZENZ_METAL").is_ok_and(|value| value == "1");
+    #[cfg(target_os = "macos")]
+    if use_metal {
+        assert!(
+            pyxis::matmul::get_metal_ref().is_some(),
+            "PYXIS_ZENZ_METAL=1 requires a Metal device"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        !use_metal,
+        "PYXIS_ZENZ_METAL=1 requires macOS with a Metal device"
+    );
+    let backend = if use_metal { "Metal" } else { "CPU" };
+    let model = Arc::new(Model::load(Path::new(&model_path), None, use_metal).expect("load zenz"));
     let tsv = std::fs::read_to_string(golden_path).expect("read golden TSV");
     let mut violations = Vec::new();
     let mut lines = 0;
@@ -144,6 +173,7 @@ fn zenz_matches_llama_cpp_golden() {
     let mut greedy_mismatches = 0;
     let mut top_differences = Differences::default();
     let mut all_differences = Differences::default();
+    let mut latencies = Vec::new();
     for (index, line) in tsv
         .lines()
         .enumerate()
@@ -167,16 +197,34 @@ fn zenz_matches_llama_cpp_golden() {
             .collect();
         let candidates: Vec<_> = texts.iter().map(String::as_str).collect();
         // The TSV token count excludes EOS; Prompt::score includes EOS in its score.
-        let actual_scores = match model
-            .prompt(&prompt)
-            .and_then(|mut prompt| prompt.score(&candidates))
+        let score = || {
+            model
+                .prompt(&prompt)
+                .and_then(|mut prompt| prompt.score(&candidates))
+        };
+        if latencies.is_empty()
+            && let Err(error) = score()
         {
+            violations.push(format!("line {line_number}: warm-up failed: {error}"));
+            continue;
+        }
+        // Both calls tokenize inside this timed region. One complete warm-up is excluded.
+        let start = Instant::now();
+        let scores = score();
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let actual_scores = match scores {
             Ok(scores) => scores,
             Err(error) => {
                 violations.push(format!("line {line_number}: {error}"));
                 continue;
             }
         };
+        latencies.push(latency_ms);
+        eprintln!(
+            "line {line_number}: {backend} prompt + score {:.3} ms, candidates={}",
+            latency_ms,
+            candidates.len()
+        );
         let mut reference_top = 0;
         for (candidate_index, candidate) in line.candidates.iter().enumerate() {
             let text = &texts[candidate_index];
@@ -239,8 +287,9 @@ fn zenz_matches_llama_cpp_golden() {
             );
         }
     }
+    let (median_ms, p95_ms) = latency_percentiles(&mut latencies);
     eprintln!(
-        "zenz golden: lines={lines}, top-1 swaps={swaps}, top |difference| max={:.6} mean={:.6}, all |difference| max={:.6} mean={:.6}, greedy mismatches={greedy_mismatches}",
+        "zenz golden ({backend}): lines={lines}, top-1 swaps={swaps}, top |difference| max={:.6} mean={:.6}, all |difference| max={:.6} mean={:.6}, greedy mismatches={greedy_mismatches}; prompt + score latency (tokenization included, one warm-up excluded): median={median_ms:.3} ms, p95={p95_ms:.3} ms",
         top_differences.max,
         top_differences.mean(),
         all_differences.max,
@@ -275,4 +324,13 @@ fn golden_tsv_parses_candidate_text_containing_equals() {
     assert_eq!(line.candidates[0].score, -1.25);
     assert_eq!(line.candidates[0].token_count, 3);
     assert!(parse_line("\treading\tanswer\tkind\t2\ta=-1=1\tgreedy").is_err());
+}
+
+#[test]
+fn golden_latency_summary_reports_median_and_nearest_rank_p95() {
+    assert_eq!(latency_percentiles(&mut []), (0.0, 0.0));
+    assert_eq!(latency_percentiles(&mut [7.0]), (7.0, 7.0));
+    assert_eq!(latency_percentiles(&mut [9.0, 1.0, 5.0, 3.0]), (4.0, 9.0));
+    let mut samples: Vec<_> = (1..=21).rev().map(f64::from).collect();
+    assert_eq!(latency_percentiles(&mut samples), (11.0, 20.0));
 }

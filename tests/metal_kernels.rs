@@ -86,6 +86,153 @@ fn assert_bits(name: &str, actual: &[f32], expected: &[f32]) {
     }
 }
 
+#[test]
+fn layernorm_matches_cpu_for_random_constant_and_extreme_rows() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 127;
+    for width in [1, 17, 32, 65, 768, 2049] {
+        let rows = 6;
+        let mut input = random_values(rows * width, &mut seed);
+        input[..width].fill(0.0);
+        input[width..2 * width].fill(100.0);
+        input[2 * width..3 * width].fill(-100.0);
+        for value in &mut input[3 * width..4 * width] {
+            *value *= 10_000.0;
+        }
+        for value in &mut input[4 * width..5 * width] {
+            *value *= 1e-4;
+        }
+        let weights = random_values(width, &mut seed);
+        let biases = random_values(width, &mut seed);
+        let expected: Vec<_> = input
+            .chunks_exact(width)
+            .flat_map(|row| {
+                let mean = row.iter().sum::<f32>() / width as f32;
+                let variance =
+                    row.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / width as f32;
+                let factor = 1.0 / (variance + EPS).sqrt();
+                row.iter()
+                    .zip(&weights)
+                    .zip(&biases)
+                    .map(move |((&x, &w), &b)| (x - mean) * factor * w + b)
+            })
+            .collect();
+        let x = metal.create_buffer(&input);
+        let weight = metal.create_buffer(&weights);
+        let bias = metal.create_buffer(&biases);
+        let output = metal.create_buffer(&vec![0.125; input.len() + 7]);
+        submit(&metal, |encoder| {
+            kernels.encode_layernorm(encoder, &x, &weight, &bias, &output, rows, width, EPS);
+        });
+        let actual = read(&output, input.len() + 7);
+        assert_close(
+            &format!("LayerNorm width={width}"),
+            &actual[..input.len()],
+            &expected,
+            5e-5,
+        );
+        assert_bits("LayerNorm input", &read(&x, input.len()), &input);
+        assert_bits("LayerNorm output tail", &actual[input.len()..], &[0.125; 7]);
+        assert_bits("LayerNorm weight", &read(&weight, width), &weights);
+        assert_bits("LayerNorm bias", &read(&bias, width), &biases);
+    }
+}
+
+#[test]
+fn bias_add_matches_cpu_for_multiple_rows_and_extreme_inputs() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 131;
+    for width in [1, 17, 32, 65, 769] {
+        let rows = 5;
+        let mut input = random_values(rows * width, &mut seed);
+        input[..width].fill(f32::MAX / 4.0);
+        input[width..2 * width].fill(f32::MIN / 4.0);
+        let biases = random_values(width, &mut seed);
+        let expected: Vec<_> = input
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + biases[i % width])
+            .collect();
+        let mut padded = input.clone();
+        padded.extend([0.125; 7]);
+        let values = metal.create_buffer(&padded);
+        let bias = metal.create_buffer(&biases);
+        submit(&metal, |encoder| {
+            kernels.encode_bias_add(encoder, &values, &bias, rows, width);
+        });
+        let actual = read(&values, padded.len());
+        assert_bits(
+            &format!("bias add width={width}"),
+            &actual[..input.len()],
+            &expected,
+        );
+        assert_bits("bias add output tail", &actual[input.len()..], &[0.125; 7]);
+        assert_bits("bias add bias", &read(&bias, width), &biases);
+    }
+}
+
+#[test]
+fn gelu_matches_cpu_and_saturates_at_large_magnitudes() {
+    let Some((metal, kernels)) = context() else {
+        return;
+    };
+    let mut seed = 137;
+    for width in [17, 32, 65, 769] {
+        let mut input = random_values(3 * width, &mut seed);
+        for x in &mut input {
+            *x *= 8.0;
+        }
+        input[..16].copy_from_slice(&[
+            -100.0,
+            -20.0,
+            -10.0,
+            -6.0,
+            -3.0,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            3.0,
+            6.0,
+            10.0,
+            20.0,
+            100.0,
+            f32::MIN,
+            f32::MAX,
+        ]);
+        let expected: Vec<_> = input
+            .iter()
+            .map(|&x| {
+                0.5 * x
+                    * (1.0
+                        + ((2.0 / std::f32::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
+            })
+            .collect();
+        let mut padded = input.clone();
+        padded.extend([0.125; 7]);
+        let values = metal.create_buffer(&padded);
+        submit(&metal, |encoder| {
+            kernels.encode_gelu(encoder, &values, input.len())
+        });
+        let actual = read(&values, padded.len());
+        assert_close(
+            &format!("GELU width={width}"),
+            &actual[..input.len()],
+            &expected,
+            2e-6,
+        );
+        assert_eq!(actual[0], 0.0);
+        assert_eq!(actual[13], 100.0);
+        assert_eq!(actual[14], 0.0);
+        assert_eq!(actual[15], f32::MAX);
+        assert_bits("GELU output tail", &actual[input.len()..], &[0.125; 7]);
+    }
+}
+
 // T1 error bounds (plan-speed2.md section 4). u is the f32 unit roundoff and
 // gamma(n) = n*u / (1 - n*u) bounds the relative error of summing n non-negative f32 terms,
 // squares included, in any order. Kernels whose summation order differs from the CPU path are

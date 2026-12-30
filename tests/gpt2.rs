@@ -30,15 +30,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_dimensions(HIDDEN, FFN, CONTEXT)
+    }
+
+    fn with_dimensions(hidden: usize, intermediate: usize, context: usize) -> Self {
         let mut metadata = vec![(
             "general.architecture".to_owned(),
             GgufValue::String("gpt2".to_owned()),
         )];
         for (key, value) in [
             ("block_count", LAYERS),
-            ("context_length", CONTEXT),
-            ("embedding_length", HIDDEN),
-            ("feed_forward_length", FFN),
+            ("context_length", context),
+            ("embedding_length", hidden),
+            ("feed_forward_length", intermediate),
             ("attention.head_count", HEADS),
         ] {
             metadata.push((format!("gpt2.{key}"), GgufValue::U32(value as u32)));
@@ -70,21 +74,21 @@ impl Fixture {
             metadata,
             tensors: vec![],
         };
-        fixture.add("token_embd.weight", &[HIDDEN, VOCAB]);
-        fixture.add("position_embd.weight", &[HIDDEN, CONTEXT]);
-        fixture.add("output_norm.weight", &[HIDDEN]);
-        fixture.add("output_norm.bias", &[HIDDEN]);
-        fixture.add("output.weight", &[HIDDEN, VOCAB]);
+        fixture.add("token_embd.weight", &[hidden, VOCAB]);
+        fixture.add("position_embd.weight", &[hidden, context]);
+        fixture.add("output_norm.weight", &[hidden]);
+        fixture.add("output_norm.bias", &[hidden]);
+        fixture.add("output.weight", &[hidden, VOCAB]);
         for layer in 0..LAYERS {
             for norm in ["attn_norm", "ffn_norm"] {
-                fixture.add(&format!("blk.{layer}.{norm}.weight"), &[HIDDEN]);
-                fixture.add(&format!("blk.{layer}.{norm}.bias"), &[HIDDEN]);
+                fixture.add(&format!("blk.{layer}.{norm}.weight"), &[hidden]);
+                fixture.add(&format!("blk.{layer}.{norm}.bias"), &[hidden]);
             }
             for (name, input, output) in [
-                ("attn_qkv", HIDDEN, 3 * HIDDEN),
-                ("attn_output", HIDDEN, HIDDEN),
-                ("ffn_up", HIDDEN, FFN),
-                ("ffn_down", FFN, HIDDEN),
+                ("attn_qkv", hidden, 3 * hidden),
+                ("attn_output", hidden, hidden),
+                ("ffn_up", hidden, intermediate),
+                ("ffn_down", intermediate, hidden),
             ] {
                 fixture.add(&format!("blk.{layer}.{name}.weight"), &[input, output]);
                 fixture.add(&format!("blk.{layer}.{name}.bias"), &[output]);
@@ -119,8 +123,9 @@ impl Fixture {
                 "output_norm.weight" => tensor.values.fill(0.0),
                 "output_norm.bias" => tensor.values.fill(1.0),
                 "output.weight" => {
+                    let hidden = tensor.dims[0];
                     tensor.values.fill(0.0);
-                    tensor.values[token_id * HIDDEN..(token_id + 1) * HIDDEN].fill(25.0);
+                    tensor.values[token_id * hidden..(token_id + 1) * hidden].fill(25.0);
                 }
                 _ => {}
             }
@@ -341,13 +346,225 @@ fn gpt2_incremental_logits_match_longer_prefills() {
 }
 
 #[test]
-fn gpt2_rejects_metal_explicitly() {
+fn gpt2_metal_request_loads_and_falls_back_without_a_device() {
     let dir = tempfile::tempdir().unwrap();
-    let error = Model::load(&Fixture::new().write(dir.path()), None, true)
-        .err()
-        .expect("reject Metal");
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert_eq!(error.to_string(), "GPT-2 on Metal is not supported yet");
+    let path = Fixture::new().write(dir.path());
+    let model = Model::load(&path, None, true).expect("load GPT-2 with Metal requested");
+    let cpu = Model::load(&path, None, false).unwrap();
+    // This fixture's matrix input widths are not multiples of 32, so both use F32.
+    for (actual, expected) in model
+        .teacher_forced_logits("ab", &[3, 4, 1])
+        .iter()
+        .zip(cpu.teacher_forced_logits("ab", &[3, 4, 1]))
+    {
+        assert_close(
+            actual,
+            &expected.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn metal_available() -> bool {
+    if metal::Device::system_default().is_none() {
+        eprintln!("Metal device not available, skipping GPT-2 Metal test");
+        return false;
+    }
+    pyxis::matmul::get_metal_ref().expect("compile matmul pipelines on a Metal device");
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn equal_weight_models(mut fixture: Fixture) -> (Arc<Model>, Arc<Model>) {
+    let gpu_dir = tempfile::tempdir().unwrap();
+    let gpu = Arc::new(Model::load(&fixture.write(gpu_dir.path()), None, true).unwrap());
+    // The CPU reference uses F32 representations of exactly the same int8 values.
+    // Embeddings and matrices whose input width is not divisible by 32 stay untouched.
+    for tensor in &mut fixture.tensors {
+        if tensor.dims.len() != 2
+            || tensor.name == "token_embd.weight"
+            || tensor.name == "position_embd.weight"
+            || !tensor.dims[0].is_multiple_of(32)
+        {
+            continue;
+        }
+        let pyxis::weights::Weights::Int8 {
+            data,
+            scales,
+            block_size,
+            ..
+        } = pyxis::weights::Weights::quantize_int8(&tensor.values, 32)
+        else {
+            unreachable!()
+        };
+        tensor.values = data
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| f32::from(q) * scales[i / block_size])
+            .collect();
+    }
+    let cpu_dir = tempfile::tempdir().unwrap();
+    let cpu = Arc::new(Model::load(&fixture.write(cpu_dir.path()), None, false).unwrap());
+    (cpu, gpu)
+}
+
+#[cfg(target_os = "macos")]
+fn assert_metal_logits(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
+    assert_eq!(actual.len(), expected.len());
+    let mut maximum = 0.0_f32;
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &e) in actual.iter().zip(expected) {
+            assert!(a.is_finite() && e.is_finite());
+            maximum = maximum.max((a - e).abs());
+        }
+    }
+    eprintln!("GPT-2 Metal vs equal-weight CPU: max |logit difference|={maximum:.9e}");
+    assert!(maximum <= 3e-5, "logit difference {maximum:e}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpt2_metal_prefill_and_decode_match_equal_weight_cpu() {
+    if !metal_available() {
+        return;
+    }
+    // 32 exercises Q8 mat-vec; 64 exercises batched Q8 Rows and Mm; 10 stays F32.
+    // The mixed shapes also check ffn_down's independent input-width decision.
+    for (hidden, intermediate) in [(32, 64), (64, 96), (10, 14), (32, 45), (10, 32)] {
+        let (cpu, gpu) = equal_weight_models(Fixture::with_dimensions(hidden, intermediate, 40));
+        for prompt in ["a", "abc", "abcdabcdabcdabcda"] {
+            let forced = [1, 3, 2, 4, 3];
+            let expected = cpu.teacher_forced_logits(prompt, &forced);
+            let actual = gpu.teacher_forced_logits(prompt, &forced);
+            assert_metal_logits(&actual, &expected);
+            // A longer prefill must select the same position embedding as decode.
+            let full = gpu.teacher_forced_logits(&format!("{prompt}ac"), &[2]);
+            assert_metal_logits(&actual[2..3], &full);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpt2_metal_all_row_scores_match_cpu_and_restore_the_prompt() {
+    if !metal_available() {
+        return;
+    }
+    for (hidden, intermediate) in [(32, 64), (64, 128), (10, 14)] {
+        let fixture = Fixture::with_dimensions(hidden, intermediate, 48);
+        let dir = tempfile::tempdir().unwrap();
+        let tokenizer = PyxisTokenizer::from_gguf(
+            &pyxis::gguf::GgufFile::parse(&fixture.write(dir.path())).unwrap(),
+        )
+        .unwrap();
+        let (cpu, gpu) = equal_weight_models(fixture);
+        let text = "dcab";
+        let candidates = ["a", "bcd", "dc", "abcdabcd", "abcdabcdabcdabcda"];
+        let mut cpu_prompt = cpu.prompt(text).unwrap();
+        let expected = cpu_prompt.score(&candidates).unwrap();
+        let mut prompt = gpu.prompt(text).unwrap();
+        let actual = prompt.score(&candidates).unwrap();
+        let mut maximum = 0.0_f64;
+        for ((&a, &e), candidate) in actual.iter().zip(&expected).zip(candidates) {
+            let forced = common::teacher_forced_score(&cpu, &tokenizer, text, candidate);
+            assert!((e - forced).abs() < 1e-5);
+            let difference = (a - e).abs();
+            maximum = maximum.max(difference);
+            assert!(difference <= 1e-4, "{candidate:?}: {a} != {e}");
+        }
+        eprintln!("GPT-2 Metal all-row scoring: max |score difference|={maximum:.9e}");
+        assert_eq!(prompt.score(&candidates).unwrap(), actual);
+        assert_eq!(
+            prompt
+                .score(&[candidates[4], candidates[0], candidates[2]])
+                .unwrap(),
+            [actual[4], actual[0], actual[2]]
+        );
+        assert!(prompt.score(&["a", ""]).is_err());
+        assert!(prompt.score(&["a", &"a".repeat(45)]).is_err());
+        assert!(prompt.score(&[]).unwrap().is_empty());
+        assert_eq!(prompt.score(&candidates).unwrap(), actual);
+        for (&candidate, &score) in candidates.iter().zip(&actual) {
+            // Compare batched all-row results with one-at-a-time decode on Metal too.
+            let forced = common::teacher_forced_score(&gpu, &tokenizer, text, candidate);
+            assert!((score - forced).abs() <= 1e-4);
+            assert_eq!(prompt.score(&[candidate]).unwrap(), [score]);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpt2_metal_scoring_grows_past_headroom_and_checks_context_limit() {
+    if !metal_available() {
+        return;
+    }
+    const LIMIT: usize = 160;
+    let (cpu, gpu) = equal_weight_models(Fixture::with_dimensions(64, 128, LIMIT));
+    let mut prompt = gpu.prompt("ab").unwrap();
+    let mut reference = cpu.prompt("ab").unwrap();
+    let baseline = prompt.score(&["c", "dcab"]).unwrap();
+    for length in [65, 103, LIMIT - 2] {
+        let long = "a".repeat(length);
+        let candidates = ["c", long.as_str(), "dcab"];
+        let expected = reference.score(&candidates).unwrap();
+        let actual = prompt.score(&candidates).unwrap();
+        let maximum = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, e)| (a - e).abs())
+            .fold(0.0, f64::max);
+        eprintln!("GPT-2 Metal cache growth length={length}: max |score difference|={maximum:.9e}");
+        assert!(maximum <= 5e-4, "score difference {maximum:e}");
+        assert_eq!([actual[0], actual[2]], [baseline[0], baseline[1]]);
+        assert_eq!(prompt.score(&candidates).unwrap(), actual);
+    }
+    let error = prompt.score(&["c", &"a".repeat(LIMIT - 1)]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(prompt.score(&["c", "dcab"]).unwrap(), baseline);
+    assert_eq!(
+        gpu.prompt(&"a".repeat(LIMIT + 1)).err().unwrap().kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut full = gpu.prompt(&"a".repeat(LIMIT)).unwrap();
+    assert!(full.score(&[]).unwrap().is_empty());
+    assert_eq!(
+        full.score(&["a"]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gpu.teacher_forced_logits(&"a".repeat(LIMIT), &[1, 1]);
+    }))
+    .expect_err("reject decode past the learned position limit");
+    assert!(
+        panic
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("context length 160 exceeded")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpt2_metal_generation_stops_at_the_context_limit() {
+    if !metal_available() {
+        return;
+    }
+    let mut fixture = Fixture::with_dimensions(32, 64, CONTEXT);
+    fixture.always_generate(1);
+    let dir = tempfile::tempdir().unwrap();
+    let model = Model::load(&fixture.write(dir.path()), None, true).unwrap();
+    for length in [1, CONTEXT - 1, CONTEXT] {
+        assert_eq!(
+            model.greedy_token_ids(&"a".repeat(length), 100),
+            vec![1; CONTEXT - length]
+        );
+        assert_eq!(
+            model.benchmark(&"a".repeat(length), 100).decode_tokens,
+            CONTEXT - length
+        );
+    }
 }
 
 #[test]

@@ -14,6 +14,11 @@ impl LayerNorm {
         Self { weight, bias, eps }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_parts(&self) -> (&[f32], &[f32], f32) {
+        (&self.weight, &self.bias, self.eps)
+    }
+
     fn forward(&self, x: &mut [f32]) {
         assert_eq!(x.len(), self.weight.len());
         assert_eq!(x.len(), self.bias.len());
@@ -261,5 +266,119 @@ mod tests {
             3,
             &mut crate::kv_cache::KvCache::new(0, 4),
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_all_row_logits_match_cpu_at_nonzero_positions_and_after_truncation() {
+        use crate::metal_gpt2::MetalGpt2;
+        use crate::output_head::{LogitRows, OutputHead};
+
+        if metal::Device::system_default().is_none() {
+            eprintln!("Metal device not available, skipping GPT-2 all-row logits test");
+            return;
+        }
+        let metal = crate::matmul::get_metal_ref().expect("compile matmul pipelines");
+        fn values(count: usize, salt: usize) -> Vec<f32> {
+            (0..count)
+                .map(|i| ((i * 17 + salt * 13 + i * i * 3) % 41) as f32 * 0.006 - 0.12)
+                .collect()
+        }
+        let norm = |width| {
+            LayerNorm::new(
+                (0..width).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect(),
+                values(width, 3),
+                1e-5,
+            )
+        };
+        for (hidden, intermediate) in [(64, 96), (10, 14)] {
+            let build = |gpu| {
+                let mut salt = 0;
+                let mut matrix = |output, input: usize| {
+                    salt += 1;
+                    let values = values(output * input, salt);
+                    let weight = if input.is_multiple_of(32) {
+                        Weights::quantize_int8(&values, 32)
+                    } else {
+                        Weights::F32(values)
+                    };
+                    if gpu {
+                        weight.to_metal(metal, input)
+                    } else {
+                        weight
+                    }
+                };
+                let blocks = (0..2)
+                    .map(|_| Gpt2Block {
+                        attn_norm: norm(hidden),
+                        qkv: std::array::from_fn(|i| (matrix(hidden, hidden), values(hidden, i))),
+                        attn_output: matrix(hidden, hidden),
+                        attn_output_bias: values(hidden, 4),
+                        ffn_norm: norm(hidden),
+                        ffn_up: matrix(intermediate, hidden),
+                        ffn_up_bias: values(intermediate, 5),
+                        ffn_down: matrix(hidden, intermediate),
+                        ffn_down_bias: values(hidden, 6),
+                        hidden_dim: hidden,
+                        intermediate_size: intermediate,
+                        num_heads: 2,
+                    })
+                    .collect();
+                (
+                    Gpt2 {
+                        position_embedding: values(32 * hidden, 7),
+                        blocks,
+                        final_norm: norm(hidden),
+                        hidden_dim: hidden,
+                        context_length: 32,
+                    },
+                    OutputHead::new(matrix(37, hidden), 37, hidden),
+                )
+            };
+            let (cpu, cpu_head) = build(false);
+            let (gpu, gpu_head) = build(true);
+            let forward = MetalGpt2::new(metal, gpu).unwrap();
+            let mut state = forward.new_state(32);
+            let mut cache = crate::kv_cache::KvCache::new(2, hidden);
+            let mut maximum = 0.0_f32;
+            for (start, rows) in [(0, 3), (3, 1), (4, 9), (13, 17)] {
+                let embeddings = values(rows * hidden, start + 11);
+                let mut expected_hidden = embeddings.clone();
+                cpu.forward(&mut expected_hidden, rows, start, &mut cache);
+                let expected = cpu_head.logits_for_rows(&expected_hidden);
+                let actual = forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All);
+                assert_eq!(actual.len(), rows * 37);
+                for (&a, &e) in actual.iter().zip(&expected) {
+                    assert!(a.is_finite() && e.is_finite());
+                    maximum = maximum.max((a - e).abs());
+                }
+                assert_eq!(state.len(), start + rows);
+                assert_eq!(state.capacity(), 32);
+                state.truncate(start);
+                let last = forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::Last);
+                for (&a, &e) in last.iter().zip(&expected[(rows - 1) * 37..]) {
+                    assert!(a.is_finite() && e.is_finite());
+                    maximum = maximum.max((a - e).abs());
+                }
+                state.truncate(start);
+                assert_eq!(
+                    forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All),
+                    actual
+                );
+            }
+            eprintln!(
+                "GPT-2 Metal all-row/last-row logits width={hidden}: max |difference|={maximum:.9e}"
+            );
+            assert!(maximum <= 2e-5, "logit difference {maximum:e}");
+            let embeddings = values(2 * hidden, 1);
+            forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::Last);
+            assert_eq!(state.len(), 32);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    forward.forward(&gpu_head, &mut state, &embeddings, LogitRows::All);
+                }))
+                .is_err()
+            );
+        }
     }
 }

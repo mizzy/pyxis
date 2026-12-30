@@ -6,6 +6,8 @@ use crate::gpt2::{Gpt2, Gpt2Block, LayerNorm, split_qkv};
 use crate::kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 use crate::metal_forward::{MetalDecodeState, MetalForward};
+#[cfg(target_os = "macos")]
+use crate::metal_gpt2::{MetalGpt2, MetalGpt2State};
 use crate::output_head::{LogitRows, OutputHead};
 use crate::prompt::Prompt;
 use crate::rmsnorm::RmsNorm;
@@ -86,6 +88,8 @@ enum Network {
         metal: Option<MetalForward>,
     },
     Gpt2(Gpt2),
+    #[cfg(target_os = "macos")]
+    Gpt2Metal(MetalGpt2),
 }
 
 impl Network {
@@ -93,6 +97,8 @@ impl Network {
         match self {
             Self::Qwen3 { context_length, .. } => *context_length,
             Self::Gpt2(gpt2) => Some(gpt2.context_length),
+            #[cfg(target_os = "macos")]
+            Self::Gpt2Metal(gpt2) => Some(gpt2.context_length),
         }
     }
 }
@@ -122,6 +128,8 @@ pub(crate) enum DecodeCache {
     Cpu(KvCache),
     #[cfg(target_os = "macos")]
     Metal(MetalDecodeState),
+    #[cfg(target_os = "macos")]
+    MetalGpt2(MetalGpt2State),
 }
 
 impl DecodeCache {
@@ -130,6 +138,8 @@ impl DecodeCache {
             Self::Cpu(cache) => cache.truncate(len),
             #[cfg(target_os = "macos")]
             Self::Metal(state) => state.truncate(len),
+            #[cfg(target_os = "macos")]
+            Self::MetalGpt2(state) => state.truncate(len),
         }
     }
 
@@ -138,6 +148,8 @@ impl DecodeCache {
             Self::Cpu(_) => None,
             #[cfg(target_os = "macos")]
             Self::Metal(state) => Some(state.capacity()),
+            #[cfg(target_os = "macos")]
+            Self::MetalGpt2(state) => Some(state.capacity()),
         }
     }
 }
@@ -332,12 +344,6 @@ impl Model {
         quantization: Option<Quantization>,
         use_metal: bool,
     ) -> io::Result<Self> {
-        if use_metal {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "GPT-2 on Metal is not supported yet",
-            ));
-        }
         if quantization.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -393,32 +399,46 @@ impl Model {
             )?;
             let qkv_bias = gpt2_tensor(&gguf, &format!("{prefix}.attn_qkv.bias"), &[qkv_dim])?;
             let qkv = split_qkv(&qkv_weight, &qkv_bias, hidden)
-                .map(|(weight, bias)| (Weights::F32(weight), bias));
+                .map(|(weight, bias)| (gpt2_weights(weight, hidden, use_metal), bias));
+            drop(qkv_weight);
+            drop(qkv_bias);
             blocks.push(Gpt2Block {
                 attn_norm: load_norm(&format!("{prefix}.attn_norm"))?,
                 qkv,
-                attn_output: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.attn_output.weight"),
-                    &[hidden, hidden],
-                )?),
+                attn_output: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.attn_output.weight"),
+                        &[hidden, hidden],
+                    )?,
+                    hidden,
+                    use_metal,
+                ),
                 attn_output_bias: gpt2_tensor(
                     &gguf,
                     &format!("{prefix}.attn_output.bias"),
                     &[hidden],
                 )?,
                 ffn_norm: load_norm(&format!("{prefix}.ffn_norm"))?,
-                ffn_up: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.ffn_up.weight"),
-                    &[hidden, intermediate],
-                )?),
+                ffn_up: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_up.weight"),
+                        &[hidden, intermediate],
+                    )?,
+                    hidden,
+                    use_metal,
+                ),
                 ffn_up_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_up.bias"), &[intermediate])?,
-                ffn_down: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.ffn_down.weight"),
-                    &[intermediate, hidden],
-                )?),
+                ffn_down: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_down.weight"),
+                        &[intermediate, hidden],
+                    )?,
+                    intermediate,
+                    use_metal,
+                ),
                 ffn_down_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_down.bias"), &[hidden])?,
                 hidden_dim: hidden,
                 intermediate_size: intermediate,
@@ -433,11 +453,30 @@ impl Model {
             context_length,
         };
         let output_weight = gpt2_tensor(&gguf, "output.weight", &[hidden, vocab_size])?;
+        let output_head = OutputHead::new(
+            gpt2_weights(output_weight, hidden, use_metal),
+            vocab_size,
+            hidden,
+        );
+        let network = {
+            #[cfg(target_os = "macos")]
+            {
+                if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+                    Network::Gpt2Metal(MetalGpt2::new(metal, network).map_err(io::Error::other)?)
+                } else {
+                    Network::Gpt2(network)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Network::Gpt2(network)
+            }
+        };
         Ok(Self {
             tokenizer,
             embedding: Embedding::new(token_embedding, vocab_size, hidden),
-            network: Network::Gpt2(network),
-            output_head: OutputHead::new(Weights::F32(output_weight), vocab_size, hidden),
+            network,
+            output_head,
             // Use greedy decoding for deterministic GPT-2 conversion.
             sampler: Sampler::new(0.0, 1.0, 1.0),
             hidden_dim: hidden,
@@ -499,6 +538,14 @@ impl Model {
                     .map_or(capacity, |limit| capacity.min(limit));
                 DecodeCache::Metal(forward.new_state(capacity))
             }
+            #[cfg(target_os = "macos")]
+            Network::Gpt2Metal(gpt2) => {
+                let capacity = token_ids
+                    .len()
+                    .saturating_add(max_tokens)
+                    .min(gpt2.context_length);
+                DecodeCache::MetalGpt2(gpt2.new_state(capacity))
+            }
             _ => DecodeCache::Cpu(self.new_kv_cache()),
         };
         let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last);
@@ -546,6 +593,11 @@ impl Model {
             }
             (Network::Gpt2(gpt2), DecodeCache::Cpu(cache)) => {
                 gpt2.forward(&mut x, seq_len, start_pos, cache);
+            }
+            #[cfg(target_os = "macos")]
+            (Network::Gpt2Metal(gpt2), DecodeCache::MetalGpt2(state)) => {
+                assert_eq!(state.len(), start_pos);
+                return gpt2.forward(&self.output_head, state, &x, rows);
             }
             #[cfg(target_os = "macos")]
             _ => panic!("decode cache does not match network backend"),
@@ -771,6 +823,21 @@ fn gpt2_tensor(gguf: &GgufFile, name: &str, dims: &[usize]) -> io::Result<Vec<f3
         )));
     }
     gguf.tensor_f32(name)
+}
+
+fn gpt2_weights(values: Vec<f32>, in_features: usize, use_metal: bool) -> Weights {
+    #[cfg(target_os = "macos")]
+    if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+        let weight = if in_features.is_multiple_of(32) {
+            Weights::quantize_int8(&values, 32)
+        } else {
+            Weights::F32(values)
+        };
+        return weight.to_metal(metal, in_features);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (in_features, use_metal);
+    Weights::F32(values)
 }
 
 fn maybe_metal_weights(weights: Weights, use_metal: bool, in_features: usize) -> Weights {
