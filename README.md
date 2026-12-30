@@ -10,10 +10,14 @@ implemented from scratch.
 Named after [Pyxis](https://en.wikipedia.org/wiki/Pyxis) (the Compass
 constellation), part of the ancient Argo Navis ship family.
 
-## Target Model
+## Supported Models
 
-Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
-vocabulary).
+- Qwen3-1.7B: 28 transformer layers, 2048 hidden dimensions, ~151K
+  vocabulary; CPU and Metal.
+- zenz-v3.2-small (GPT-2): 12 layers, 768 hidden dimensions, 6000-token
+  vocabulary, 1024-position context; CPU with F32 weights. Quantized GGUF
+  tensors are dequantized to F32 when loaded. Optional int8/int4 quantization
+  uses the existing CPU path; Metal requests return an explicit error.
 
 ## Components
 
@@ -21,7 +25,7 @@ vocabulary).
 |-----------|-------------|
 | Safetensors parser | Read model weights from HuggingFace safetensors format |
 | GGUF parser | Read model weights from GGUF format, including Q5_K/Q6_K tensors dequantized to F32 at load time |
-| Tensor operations | Matrix multiply, softmax, RMSNorm, RoPE, SiLU |
+| Tensor operations | Matrix multiply, softmax, RMSNorm, LayerNorm, RoPE, SiLU, tanh GELU |
 | Transformer block | Self-attention + FFN, repeated per layer |
 | KV cache | Cache past key/value tensors for efficient autoregressive generation |
 | Sampling | Temperature, top-p, repetition penalty |
@@ -45,7 +49,21 @@ pyxis /path/to/qwen3-1.7b/ "Hello" --metal
 
 # Benchmark mode
 pyxis /path/to/qwen3-1.7b/ "Hello" --bench
+
+# zenz GPT-2 GGUF on CPU (Bash/Zsh Unicode escapes for a katakana reading)
+pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01'
+pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01' --bench
 ```
+
+zenz loads its tokenizer from GGUF metadata; no `tokenizer.json` is needed.
+Its prompt tags are `\u{EE02}` (U+EE02) before optional context, `\u{EE00}`
+(U+EE00) before the katakana reading, and `\u{EE01}` (U+EE01) before the
+converted output. Keep the last 40 characters of context, replace ASCII spaces
+with U+3000, and remove newlines before assembling the prompt. Generation stops
+at the model's context length.
+
+The zenz-v3.2-small model is licensed under CC-BY-SA 4.0. Model files are not
+distributed in this repository.
 
 ## Benchmarks
 

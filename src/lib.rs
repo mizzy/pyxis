@@ -4,6 +4,7 @@ pub mod embedding;
 pub mod ffn;
 pub mod fp_noise;
 pub mod gguf;
+mod gpt2;
 pub mod kv_cache;
 pub mod matmul;
 #[cfg(target_os = "macos")]

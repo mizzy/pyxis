@@ -2,6 +2,7 @@ use crate::attention::Attention;
 use crate::embedding::Embedding;
 use crate::ffn::Ffn;
 use crate::gguf::GgufFile;
+use crate::gpt2::{Gpt2, Gpt2Block, LayerNorm, split_qkv};
 use crate::kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 use crate::metal_forward::{MetalDecodeState, MetalForward};
@@ -67,7 +68,7 @@ impl BenchmarkResult {
 pub struct Model {
     tokenizer: PyxisTokenizer,
     embedding: Embedding,
-    transformer: Transformer,
+    network: Network,
     output_head: OutputHead,
     #[cfg(target_os = "macos")]
     metal_forward: Option<MetalForward>,
@@ -75,6 +76,21 @@ pub struct Model {
     hidden_dim: usize,
     num_layers: usize,
     kv_dim: usize,
+    context_length: Option<usize>,
+}
+
+enum Network {
+    Qwen3(Transformer),
+    Gpt2(Gpt2),
+}
+
+impl Network {
+    fn forward(&self, x: &mut [f32], seq_len: usize, start_pos: usize, cache: &mut KvCache) {
+        match self {
+            Self::Qwen3(transformer) => transformer.forward(x, seq_len, start_pos, cache),
+            Self::Gpt2(gpt2) => gpt2.forward(x, seq_len, start_pos, cache),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,7 +123,11 @@ impl Model {
     pub fn load(model_path: &Path, quantize: Option<&str>, use_metal: bool) -> io::Result<Self> {
         let quantization = quantize.map(parse_quantization).transpose()?;
         let (tokenizer, config, tensor_store) = if is_gguf_path(model_path) {
-            load_gguf_inputs(model_path)?
+            let gguf = GgufFile::parse(model_path)?;
+            if gguf.get_str("general.architecture") == Some("gpt2") {
+                return Self::load_gpt2(gguf, quantization, use_metal);
+            }
+            load_gguf_inputs(model_path, gguf)?
         } else {
             (
                 PyxisTokenizer::load(&model_path.join("tokenizer.json"))?,
@@ -270,7 +290,7 @@ impl Model {
         Ok(Self {
             tokenizer,
             embedding,
-            transformer,
+            network: Network::Qwen3(transformer),
             output_head,
             #[cfg(target_os = "macos")]
             metal_forward,
@@ -278,6 +298,173 @@ impl Model {
             hidden_dim: config.hidden_size,
             num_layers: config.num_hidden_layers,
             kv_dim: config.num_key_value_heads * config.head_dim,
+            context_length: None,
+        })
+    }
+
+    fn load_gpt2(
+        gguf: GgufFile,
+        quantization: Option<Quantization>,
+        use_metal: bool,
+    ) -> io::Result<Self> {
+        if use_metal {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "GPT-2 on Metal is not supported yet",
+            ));
+        }
+        let hidden = gguf_required_u32(&gguf, "gpt2", "embedding_length")? as usize;
+        let num_layers = gguf_required_u32(&gguf, "gpt2", "block_count")? as usize;
+        let num_heads = gguf_required_u32(&gguf, "gpt2", "attention.head_count")? as usize;
+        let intermediate = gguf_required_u32(&gguf, "gpt2", "feed_forward_length")? as usize;
+        let context_length = gguf_required_u32(&gguf, "gpt2", "context_length")? as usize;
+        let eps = gguf_required_f32(&gguf, "gpt2", "attention.layer_norm_epsilon")?;
+        if hidden == 0
+            || num_layers == 0
+            || num_heads == 0
+            || intermediate == 0
+            || context_length == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GPT-2 dimensions and attention head count must be greater than zero",
+            ));
+        }
+        if !hidden.is_multiple_of(num_heads) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GPT-2 hidden size must be divisible by attention head count",
+            ));
+        }
+        if !eps.is_finite() || eps <= 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GPT-2 layer norm epsilon must be finite and greater than zero",
+            ));
+        }
+        let vocab_size = gguf
+            .tensor_info("token_embd.weight")
+            .and_then(|tensor| tensor.dims.get(1))
+            .copied()
+            .and_then(|size| usize::try_from(size).ok())
+            .filter(|&size| size > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "GPT-2 token_embd.weight must have a nonzero vocabulary dimension",
+                )
+            })?;
+        let tokenizer = PyxisTokenizer::from_gguf(&gguf)?;
+        if !matches!(gguf.metadata.get("tokenizer.ggml.tokens"),
+            Some(crate::gguf::GgufValue::Array(tokens)) if tokens.len() == vocab_size)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GPT-2 token_embd.weight vocabulary size must match tokenizer.ggml.tokens",
+            ));
+        }
+        let prepare_weights = |values: Vec<f32>, out_features, in_features| {
+            let weights = Weights::F32(values);
+            match quantization {
+                Some(mode) => quantize_weights(weights, out_features, in_features, mode),
+                None => weights,
+            }
+        };
+        let token_embedding = gpt2_tensor(&gguf, "token_embd.weight", &[hidden, vocab_size])?;
+        let position_embedding =
+            gpt2_tensor(&gguf, "position_embd.weight", &[hidden, context_length])?;
+        let load_norm = |name: &str| -> io::Result<LayerNorm> {
+            Ok(LayerNorm::new(
+                gpt2_tensor(&gguf, &format!("{name}.weight"), &[hidden])?,
+                gpt2_tensor(&gguf, &format!("{name}.bias"), &[hidden])?,
+                eps,
+            ))
+        };
+        let mut blocks = Vec::new();
+        let qkv_dim = hidden.checked_mul(3).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "GPT-2 QKV dimension overflow")
+        })?;
+        for layer in 0..num_layers {
+            let prefix = format!("blk.{layer}");
+            let qkv_weight = gpt2_tensor(
+                &gguf,
+                &format!("{prefix}.attn_qkv.weight"),
+                &[hidden, qkv_dim],
+            )?;
+            let qkv_bias = gpt2_tensor(&gguf, &format!("{prefix}.attn_qkv.bias"), &[qkv_dim])?;
+            let qkv = split_qkv(&qkv_weight, &qkv_bias, hidden)
+                .map(|(weight, bias)| (prepare_weights(weight, hidden, hidden), bias));
+            blocks.push(Gpt2Block {
+                attn_norm: load_norm(&format!("{prefix}.attn_norm"))?,
+                qkv,
+                attn_output: prepare_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.attn_output.weight"),
+                        &[hidden, hidden],
+                    )?,
+                    hidden,
+                    hidden,
+                ),
+                attn_output_bias: gpt2_tensor(
+                    &gguf,
+                    &format!("{prefix}.attn_output.bias"),
+                    &[hidden],
+                )?,
+                ffn_norm: load_norm(&format!("{prefix}.ffn_norm"))?,
+                ffn_up: prepare_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_up.weight"),
+                        &[hidden, intermediate],
+                    )?,
+                    intermediate,
+                    hidden,
+                ),
+                ffn_up_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_up.bias"), &[intermediate])?,
+                ffn_down: prepare_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_down.weight"),
+                        &[intermediate, hidden],
+                    )?,
+                    hidden,
+                    intermediate,
+                ),
+                ffn_down_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_down.bias"), &[hidden])?,
+                hidden_dim: hidden,
+                intermediate_size: intermediate,
+                num_heads,
+            });
+        }
+        let network = Gpt2 {
+            position_embedding,
+            blocks,
+            final_norm: load_norm("output_norm")?,
+            hidden_dim: hidden,
+            context_length,
+        };
+        let output_weight = if gguf.tensor_info("output.weight").is_some() {
+            gpt2_tensor(&gguf, "output.weight", &[hidden, vocab_size])?
+        } else {
+            token_embedding.clone()
+        };
+        Ok(Self {
+            tokenizer,
+            embedding: Embedding::new(token_embedding, vocab_size, hidden),
+            network: Network::Gpt2(network),
+            output_head: OutputHead::new(
+                prepare_weights(output_weight, vocab_size, hidden),
+                vocab_size,
+                hidden,
+            ),
+            #[cfg(target_os = "macos")]
+            metal_forward: None,
+            sampler: Sampler::new(0.7, 0.9, 1.2),
+            hidden_dim: hidden,
+            num_layers,
+            kv_dim: hidden,
+            context_length: Some(context_length),
         })
     }
 
@@ -290,16 +477,19 @@ impl Model {
         match cache {
             DecodeCache::Cpu(cache) => {
                 let mut x = embedding.to_vec();
-                self.transformer.forward(&mut x, 1, start_pos, cache);
+                self.network.forward(&mut x, 1, start_pos, cache);
                 self.output_head.logits(&x)
             }
             #[cfg(target_os = "macos")]
             DecodeCache::Metal(state) => {
                 assert_eq!(state.len(), start_pos);
+                let Network::Qwen3(transformer) = &self.network else {
+                    unreachable!("Metal decode requires the Qwen3 network");
+                };
                 self.metal_forward
                     .as_ref()
                     .expect("Metal decode state requires Metal forward")
-                    .decode(&self.transformer, &self.output_head, state, embedding)
+                    .decode(transformer, &self.output_head, state, embedding)
             }
         }
     }
@@ -314,18 +504,17 @@ impl Model {
             x.extend_from_slice(self.embedding.lookup(*token_id as usize));
         }
         #[cfg(target_os = "macos")]
-        if let Some(forward) = &self.metal_forward {
+        if let (Some(forward), Network::Qwen3(transformer)) = (&self.metal_forward, &self.network) {
             let capacity = seq_len
                 .checked_add(max_tokens)
                 .expect("Metal decode capacity overflow: prompt length + max tokens");
-            let (state, logits) =
-                forward.prefill(&self.transformer, &self.output_head, &x, capacity);
+            let (state, logits) = forward.prefill(transformer, &self.output_head, &x, capacity);
             return (DecodeCache::Metal(state), logits);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = max_tokens;
         let mut kv_cache = self.new_kv_cache();
-        self.transformer.forward(&mut x, seq_len, 0, &mut kv_cache);
+        self.network.forward(&mut x, seq_len, 0, &mut kv_cache);
         let decode_cache = DecodeCache::Cpu(kv_cache);
         let last_start = (seq_len - 1) * self.hidden_dim;
         let logits = self
@@ -344,6 +533,10 @@ impl Model {
         forced: Option<&[u32]>,
     ) -> (Vec<u32>, Vec<Vec<f32>>) {
         let prompt_ids = self.tokenizer.encode(prompt);
+        let num_tokens = self.generation_limit(prompt_ids.len(), num_tokens);
+        if self.context_length.is_some() && num_tokens == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens);
         let mut tokens = Vec::with_capacity(num_tokens);
         let mut all_logits = Vec::with_capacity(num_tokens);
@@ -373,6 +566,7 @@ impl Model {
     /// Generates token IDs using greedy decoding, excluding EOS.
     pub fn greedy_token_ids(&self, prompt: &str, max_tokens: usize) -> Vec<u32> {
         let mut token_ids = self.tokenizer.encode(prompt);
+        let max_tokens = self.generation_limit(token_ids.len(), max_tokens);
         let mut generated_token_ids = Vec::new();
 
         if token_ids.is_empty() || max_tokens == 0 {
@@ -400,6 +594,7 @@ impl Model {
 
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
         let mut token_ids = self.tokenizer.encode(prompt);
+        let max_tokens = self.generation_limit(token_ids.len(), max_tokens);
         let mut generated_token_ids = Vec::new();
 
         if token_ids.is_empty() || max_tokens == 0 {
@@ -430,7 +625,12 @@ impl Model {
 
     pub fn benchmark(&self, prompt: &str, max_tokens: usize) -> BenchmarkResult {
         let mut token_ids = self.tokenizer.encode(prompt);
-        if token_ids.is_empty() {
+        let max_tokens = self.generation_limit(token_ids.len(), max_tokens);
+        if token_ids.is_empty()
+            || self
+                .context_length
+                .is_some_and(|limit| token_ids.len() > limit)
+        {
             return BenchmarkResult {
                 load_time_ms: 0.0,
                 warmup_prefill_time_ms: 0.0,
@@ -502,6 +702,54 @@ impl Model {
             sampler_time_ms,
         }
     }
+
+    fn generation_limit(&self, prompt_len: usize, requested: usize) -> usize {
+        self.context_length.map_or(requested, |limit| {
+            if prompt_len == 0 {
+                0
+            } else {
+                requested.min(limit.saturating_sub(prompt_len))
+            }
+        })
+    }
+}
+
+fn gpt2_tensor(gguf: &GgufFile, name: &str, dims: &[usize]) -> io::Result<Vec<f32>> {
+    let invalid = |message: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GPT-2 tensor {name}: {message}"),
+        )
+    };
+    let tensor = gguf
+        .tensor_info(name)
+        .ok_or_else(|| invalid("missing required tensor".to_owned()))?;
+    if tensor.dims.len() != dims.len()
+        || tensor
+            .dims
+            .iter()
+            .zip(dims)
+            .any(|(&actual, &expected)| actual != expected as u64)
+    {
+        return Err(invalid(format!(
+            "expected dimensions {dims:?}, got {:?}",
+            tensor.dims
+        )));
+    }
+    let expected = dims
+        .iter()
+        .try_fold(1usize, |length, &dim| length.checked_mul(dim))
+        .ok_or_else(|| invalid("element count overflow".to_owned()))?;
+    let values = gguf
+        .tensor_f32(name)
+        .map_err(|error| invalid(error.to_string()))?;
+    if values.len() != expected {
+        return Err(invalid(format!(
+            "expected {expected} elements, got {}",
+            values.len()
+        )));
+    }
+    Ok(values)
 }
 
 fn maybe_metal_weights(weights: Weights, use_metal: bool, in_features: usize) -> Weights {
@@ -523,8 +771,10 @@ fn read_config(path: &Path) -> io::Result<ModelConfig> {
     serde_json::from_str(&json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn load_gguf_inputs(path: &Path) -> io::Result<(PyxisTokenizer, ModelConfig, TensorStore)> {
-    let gguf = GgufFile::parse(path)?;
+fn load_gguf_inputs(
+    path: &Path,
+    gguf: GgufFile,
+) -> io::Result<(PyxisTokenizer, ModelConfig, TensorStore)> {
     let config = config_from_gguf(&gguf)?;
     let tokenizer_path = path
         .parent()

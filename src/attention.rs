@@ -116,47 +116,71 @@ impl Attention {
         }
 
         cache.append(&new_keys, &new_values, seq_len);
-        let cached_len = cache.len();
-        let keys = cache.keys();
-        let values = cache.values();
-        let mut head_outputs = vec![0.0; seq_len * q_dim];
-        let scale = (self.head_dim as f32).sqrt();
+        let head_outputs = scaled_dot_product_attention(
+            &queries,
+            cache,
+            seq_len,
+            start_pos,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        );
+        matmul(&head_outputs, &self.wo, hidden_dim, q_dim)
+    }
+}
 
-        for pos in 0..seq_len {
-            let head_outputs_row = &mut head_outputs[pos * q_dim..(pos + 1) * q_dim];
+/// Causal scaled dot-product attention over the keys and values already in the cache.
+pub(crate) fn scaled_dot_product_attention(
+    queries: &[f32],
+    cache: &LayerCache,
+    seq_len: usize,
+    start_pos: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let q_dim = num_q_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let cached_len = cache.len();
+    let keys = cache.keys();
+    let values = cache.values();
+    let mut head_outputs = vec![0.0; seq_len * q_dim];
+    let scale = (head_dim as f32).sqrt();
 
-            for q_head in 0..self.num_q_heads {
-                let kv_head = q_head * self.num_kv_heads / self.num_q_heads;
-                let q_start = pos * q_dim + q_head * self.head_dim;
-                let mut scores = vec![f32::NEG_INFINITY; cached_len];
-                let max_key_pos = start_pos + pos;
+    for pos in 0..seq_len {
+        let head_outputs_row = &mut head_outputs[pos * q_dim..(pos + 1) * q_dim];
 
-                for (key_pos, score) in scores.iter_mut().enumerate().take(max_key_pos + 1) {
-                    let k_start = key_pos * kv_dim + kv_head * self.head_dim;
-                    let dot = (0..self.head_dim)
-                        .map(|dim| queries[q_start + dim] * keys[k_start + dim])
-                        .sum::<f32>();
-                    *score = dot / scale;
-                }
-                crate::fp_noise::perturb(&mut scores);
+        for q_head in 0..num_q_heads {
+            let kv_head = q_head * num_kv_heads / num_q_heads;
+            let q_start = pos * q_dim + q_head * head_dim;
+            let mut scores = vec![f32::NEG_INFINITY; cached_len];
+            let max_key_pos = start_pos + pos;
 
-                softmax(&mut scores);
-                crate::fp_noise::perturb(&mut scores);
+            for (key_pos, score) in scores.iter_mut().enumerate().take(max_key_pos + 1) {
+                let k_start = key_pos * kv_dim + kv_head * head_dim;
+                let dot = (0..head_dim)
+                    .map(|dim| queries[q_start + dim] * keys[k_start + dim])
+                    .sum::<f32>();
+                *score = dot / scale;
+            }
+            crate::fp_noise::perturb(&mut scores);
 
-                let out_start = q_head * self.head_dim;
-                for (key_pos, score) in scores.iter().enumerate() {
-                    let v_start = key_pos * kv_dim + kv_head * self.head_dim;
+            softmax(&mut scores);
+            crate::fp_noise::perturb(&mut scores);
 
-                    for dim in 0..self.head_dim {
-                        head_outputs_row[out_start + dim] += score * values[v_start + dim];
-                    }
+            let out_start = q_head * head_dim;
+            for (key_pos, score) in scores.iter().enumerate() {
+                let v_start = key_pos * kv_dim + kv_head * head_dim;
+
+                for dim in 0..head_dim {
+                    head_outputs_row[out_start + dim] += score * values[v_start + dim];
                 }
             }
         }
-
-        crate::fp_noise::perturb(&mut head_outputs);
-        matmul(&head_outputs, &self.wo, hidden_dim, q_dim)
     }
+
+    crate::fp_noise::perturb(&mut head_outputs);
+    head_outputs
 }
 
 /// Compute one RoPE cosine/sine pair consistently for CPU attention and GPU tables.
