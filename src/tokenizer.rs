@@ -1,4 +1,4 @@
-use crate::gguf::{GgufFile, GgufValue};
+use crate::gguf::{GgufFile, GgufValue, invalid_data};
 use std::io;
 use std::path::Path;
 use tokenizers::AddedToken;
@@ -64,17 +64,13 @@ impl PyxisTokenizer {
                 let (left, right) = merge
                     .split_once(' ')
                     .ok_or_else(|| invalid_data(format!("malformed GGUF merge: {merge:?}")))?;
-                if left.is_empty()
-                    || right.is_empty()
-                    || left.chars().chain(right.chars()).any(char::is_whitespace)
-                {
-                    return Err(invalid_data(format!("malformed GGUF merge: {merge:?}")));
-                }
                 Ok((left.to_owned(), right.to_owned()))
             })
             .collect::<io::Result<Vec<_>>>()?;
 
-        // Missing byte pieces (including zenz's ASCII space) emit no IDs, as in llama.cpp.
+        // Bytes missing from the vocabulary (zenz's ASCII space and newline) emit no IDs, as in llama.cpp.
+        // The only known difference is that missing bytes don't stop neighbouring merges; in zenz,
+        // this can only affect unassigned or private-use characters at U+80000 and above.
         let bpe = BPE::builder()
             .vocab_and_merges(vocab, merges)
             .build()
@@ -116,8 +112,4 @@ fn gguf_strings<'a>(gguf: &'a GgufFile, key: &str) -> io::Result<Vec<&'a str>> {
             _ => Err(invalid_data(format!("GGUF {key} must be a string array"))),
         })
         .collect()
-}
-
-fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
 }
