@@ -64,6 +64,30 @@ the prompt. Generation stops at the model's context length.
 The zenz-v3.2-small model is licensed under CC-BY-SA 4.0. Model files are not
 distributed in this repository.
 
+## Library use
+
+Pyxis is a 0.1 crate; pin a commit when using it as a library.
+
+```rust
+use std::{path::Path, sync::Arc};
+use pyxis::model::Model;
+
+let path = Path::new("model.gguf");
+let model = Arc::new(Model::load(path, None, false)?);
+let mut prompt = model.prompt("日本の首都は")?;
+let scores = prompt.score(&["東京", "京都"])?;
+```
+
+The prompt's KV cache is reused across candidates and scoring calls; on Metal,
+a candidate beyond the allocated headroom recomputes the prompt once to grow the
+cache. Scores are summed log-probabilities of each candidate's tokens followed by
+the tokenizer's end token, in input order. Text is not normalized or trimmed;
+bytes the vocabulary cannot represent are ignored by the tokenizer (for zenz:
+ASCII space and newline). Prompt and candidates are tokenized separately. Scoring
+prints nothing. Empty text, text producing no tokens, and sequences exceeding the
+model's context length return `InvalidInput`. One invalid candidate fails the whole
+call.
+
 ## Benchmarks
 
 Pyxis (Metal) vs llama.cpp on the same machine and model file.

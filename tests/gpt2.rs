@@ -1,9 +1,13 @@
+mod common;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use pyxis::gguf::GgufValue;
 use pyxis::model::Model;
+use pyxis::tokenizer::PyxisTokenizer;
 
 const HIDDEN: usize = 8;
 const HEADS: usize = 2;
@@ -464,7 +468,7 @@ fn gpt2_logits_allow_exact_context_fit() {
 }
 
 #[test]
-#[should_panic(expected = "GPT-2 context length 8 exceeded")]
+#[should_panic(expected = "context length 8 exceeded")]
 fn gpt2_greedy_logits_reject_one_position_over_context() {
     let dir = tempfile::tempdir().unwrap();
     let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
@@ -472,7 +476,7 @@ fn gpt2_greedy_logits_reject_one_position_over_context() {
 }
 
 #[test]
-#[should_panic(expected = "GPT-2 context length 8 exceeded")]
+#[should_panic(expected = "context length 8 exceeded")]
 fn gpt2_teacher_forcing_rejects_one_position_over_context() {
     let dir = tempfile::tempdir().unwrap();
     let model = Model::load(&Fixture::new().write(dir.path()), None, false).unwrap();
@@ -603,4 +607,180 @@ fn gpt2_cli_accepts_gguf_prompt_and_benchmark() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Decode:      5 tokens"));
+}
+
+#[test]
+fn model_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Model>();
+    assert_send_sync::<pyxis::prompt::Prompt>();
+}
+
+#[test]
+fn gpt2_prompt_scores_match_teacher_forcing_and_reuse_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Fixture::new().write(dir.path());
+    let model = Arc::new(Model::load(&path, None, false).unwrap());
+    let tokenizer =
+        PyxisTokenizer::from_gguf(&pyxis::gguf::GgufFile::parse(&path).unwrap()).unwrap();
+    let text = "ab";
+    let candidates = ["a", "bcd", "dc", "abcdab"];
+    let expected: Vec<_> = candidates
+        .iter()
+        .map(|candidate| common::teacher_forced_score(&model, &tokenizer, text, candidate))
+        .collect();
+    let mut prompt = model.prompt(text).unwrap();
+    let actual = prompt.score(&candidates).unwrap();
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    }
+    assert_eq!(prompt.score(&candidates).unwrap(), actual);
+    let reordered = [candidates[3], candidates[1], candidates[0], candidates[2]];
+    assert_eq!(
+        prompt.score(&reordered).unwrap(),
+        [actual[3], actual[1], actual[0], actual[2]]
+    );
+    assert!(prompt.score(&[]).unwrap().is_empty());
+    assert_eq!(prompt.score(&candidates).unwrap(), actual);
+    for (&candidate, score) in candidates.iter().zip(actual) {
+        assert_eq!(prompt.score(&[candidate]).unwrap(), [score]);
+    }
+    // The handle owns its model and can be stored without a lifetime parameter.
+    drop(model);
+    assert!(prompt.score(&["d"]).unwrap()[0].is_finite());
+}
+
+#[test]
+fn gpt2_prompt_scoring_validates_inputs_without_disclosing_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Fixture::new().write(dir.path());
+    let model = Arc::new(Model::load(&path, None, false).unwrap());
+    for text in ["", "xyz", " \n", "abcdabcda"] {
+        let error = model.prompt(text).err().expect("reject invalid prompt");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        if !text.is_empty() {
+            assert!(!error.to_string().contains(text), "input leaked: {error}");
+        }
+    }
+    let private_prompt = "dcab";
+    let mut prompt = model.prompt(private_prompt).unwrap();
+    let baseline = prompt.score(&["bcd"]).unwrap();
+    for text in ["", "xyz", " \n", "cabcabc"] {
+        let error = prompt.score(&["a", text, "b"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(
+            message.contains("candidate 1"),
+            "missing input index: {message}"
+        );
+        assert!(
+            !message.contains(private_prompt),
+            "prompt leaked: {message}"
+        );
+        if !text.is_empty() {
+            assert!(!message.contains(text), "candidate leaked: {message}");
+        }
+        assert_eq!(prompt.score(&["bcd"]).unwrap(), baseline);
+    }
+    let mut full_prompt = model.prompt("abcdabcd").unwrap();
+    assert!(full_prompt.score(&[]).unwrap().is_empty());
+    let error = full_prompt.score(&["a"]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn gpt2_prompt_scoring_preserves_whitespace_and_tokenizes_separately() {
+    let mut fixture = Fixture::new();
+    let GgufValue::Array(tokens) = &mut fixture
+        .metadata
+        .iter_mut()
+        .find(|(key, _)| key == "tokenizer.ggml.tokens")
+        .unwrap()
+        .1
+    else {
+        unreachable!()
+    };
+    tokens[3] = GgufValue::String("Ġ".to_owned());
+    tokens[4] = GgufValue::String("ab".to_owned());
+    fixture
+        .metadata
+        .iter_mut()
+        .find(|(key, _)| key == "tokenizer.ggml.merges")
+        .unwrap()
+        .1 = GgufValue::Array(vec![GgufValue::String("a b".to_owned())]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture.write(dir.path());
+    let model = Arc::new(Model::load(&path, None, false).unwrap());
+    let tokenizer =
+        PyxisTokenizer::from_gguf(&pyxis::gguf::GgufFile::parse(&path).unwrap()).unwrap();
+    assert_eq!(tokenizer.encode("ab"), [4]);
+    assert_eq!(tokenizer.encode(" ab "), [3, 4, 3]);
+    let mut prompt = model.prompt("a").unwrap();
+    let candidates = ["b", " ab ", "ab"];
+    let actual = prompt.score(&candidates).unwrap();
+    assert_ne!(
+        actual[1], actual[2],
+        "candidate whitespace must not be trimmed"
+    );
+    for (&candidate, score) in candidates.iter().zip(actual) {
+        let expected = common::teacher_forced_score(&model, &tokenizer, "a", candidate);
+        assert!((score - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn gpt2_prompt_scoring_includes_eos_at_the_context_boundary() {
+    let mut fixture = Fixture::new();
+    fixture.always_generate(1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture.write(dir.path());
+    let model = Arc::new(Model::load(&path, None, false).unwrap());
+    let mut prompt = model.prompt("a").unwrap();
+    let fits = "a".repeat(CONTEXT - 1);
+    let score = prompt.score(&[&fits]).unwrap()[0];
+    // Eight predictions: seven candidate tokens and EOS; EOS is scored, never fed.
+    let expected = -200.0 - CONTEXT as f64 * (1.0 + 4.0 * (-200.0_f64).exp()).ln();
+    assert!((score - expected).abs() < 1e-10, "{score} != {expected}");
+}
+
+#[test]
+fn gpt2_prompt_scoring_is_silent() {
+    // A subprocess captures both streams without changing the test process's descriptors.
+    const CHILD: &str = "PYXIS_SCORING_SILENCE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Fixture::new().write(dir.path());
+        let model = Arc::new(Model::load(&path, None, false).unwrap());
+        assert!(model.prompt("xyz").is_err());
+        let mut prompt = model.prompt("ab").unwrap();
+        prompt.score(&["a", "bcd"]).unwrap();
+        assert!(prompt.score(&["a", "xyz"]).is_err());
+        prompt.score(&["c"]).unwrap();
+        std::process::exit(0);
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gpt2_prompt_scoring_is_silent",
+            "--nocapture",
+            "--quiet",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // libtest announces the test before entering it; the scoring API emits nothing.
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "running 1 test"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

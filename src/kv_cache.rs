@@ -20,6 +20,16 @@ impl KvCache {
         &mut self.layers[layer_idx]
     }
 
+    /// Discards positions after `len` in every layer, retaining allocated storage.
+    pub fn truncate(&mut self, len: usize) {
+        for layer in &mut self.layers {
+            assert!(len <= layer.cached_len);
+            layer.keys.truncate(len * layer.kv_dim);
+            layer.values.truncate(len * layer.kv_dim);
+            layer.cached_len = len;
+        }
+    }
+
     #[cfg(all(target_os = "macos", test))]
     pub(crate) fn layers(&self) -> &[LayerCache] {
         &self.layers
@@ -94,5 +104,32 @@ mod tests {
         cache.append(&[9.0, 10.0], &[11.0, 12.0], 1);
 
         assert_eq!(cache.keys(), &[1.0, 2.0, 3.0, 4.0, 9.0, 10.0]);
+    }
+
+    #[test]
+    fn truncate_keeps_every_layers_prefix_and_allows_appending_again() {
+        let mut cache = KvCache::new(3, 2);
+        for layer in 0..3 {
+            cache
+                .layer_mut(layer)
+                .append(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[7.0; 6], 3);
+        }
+        cache.truncate(2);
+        cache.truncate(2);
+        for layer in 0..3 {
+            let layer = cache.layer_mut(layer);
+            assert_eq!(layer.len(), 2);
+            assert_eq!(layer.keys(), [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(layer.values(), [7.0; 4]);
+            layer.append(&[9.0, 10.0], &[11.0, 12.0], 1);
+            assert_eq!(layer.keys(), [1.0, 2.0, 3.0, 4.0, 9.0, 10.0]);
+            assert_eq!(layer.values(), [7.0, 7.0, 7.0, 7.0, 11.0, 12.0]);
+        }
+        cache.truncate(0);
+        for layer in 0..3 {
+            assert!(cache.layer_mut(layer).is_empty());
+            assert!(cache.layer_mut(layer).keys().is_empty());
+            assert!(cache.layer_mut(layer).values().is_empty());
+        }
     }
 }

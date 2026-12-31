@@ -3,6 +3,33 @@
 
 pub const GGUF_PATH: &str = "/Users/mizzy/models/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf";
 
+pub fn log_probability(logits: &[f32], token: u32) -> f64 {
+    let max = logits
+        .iter()
+        .copied()
+        .map(f64::from)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = logits.iter().map(|&x| (f64::from(x) - max).exp()).sum();
+    f64::from(logits[token as usize]) - max - sum.ln()
+}
+
+pub fn teacher_forced_score(
+    model: &pyxis::model::Model,
+    tokenizer: &pyxis::tokenizer::PyxisTokenizer,
+    prompt: &str,
+    candidate: &str,
+) -> f64 {
+    let mut tokens = tokenizer.encode(candidate);
+    tokens.push(tokenizer.eos_token_id());
+    let logits = model.teacher_forced_logits(prompt, &tokens);
+    assert_eq!(logits.len(), tokens.len());
+    logits
+        .iter()
+        .zip(tokens)
+        .map(|(row, token)| log_probability(row, token))
+        .sum()
+}
+
 /// Tokens generated per prompt by the CPU reference. D was measured over these positions.
 pub const NUM_TOKENS: usize = 128;
 

@@ -4,7 +4,7 @@
 
 use crate::metal_kernels::{MetalKernels, MetalLayerCache, MetalRopeTable};
 use crate::metal_matmul::MetalMatmul;
-use crate::output_head::OutputHead;
+use crate::output_head::{LogitRows, OutputHead};
 use crate::rmsnorm::RmsNorm;
 use crate::transformer::Transformer;
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLCommandBufferStatus};
@@ -75,6 +75,15 @@ pub(crate) struct MetalDecodeState {
 impl MetalDecodeState {
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len);
+        self.len = len;
     }
 }
 
@@ -165,24 +174,9 @@ impl MetalForward {
         }
     }
 
-    /// Runs the prompt on the GPU, filling a new decode state's K/V caches directly, and
-    /// returns the state with the logits for the token after the prompt. The state has room
-    /// for `capacity` positions in total, prompt included.
-    pub(crate) fn prefill(
-        &self,
-        transformer: &Transformer,
-        output_head: &OutputHead,
-        embeddings: &[f32],
-        capacity: usize,
-    ) -> (MetalDecodeState, Vec<f32>) {
-        assert!(!embeddings.is_empty());
-        assert_eq!(embeddings.len() % self.hidden_dim, 0);
-        let rows = embeddings.len() / self.hidden_dim;
-        assert!(
-            rows <= capacity,
-            "Metal decode capacity exceeded: prompt length {rows}, capacity {capacity}"
-        );
-        let mut state = MetalDecodeState {
+    /// Allocates storage for `capacity` positions in total, prompt included.
+    pub(crate) fn new_state(&self, capacity: usize) -> MetalDecodeState {
+        MetalDecodeState {
             activations: self.activations(1),
             logits: self.matmul.create_scratch_buffer(self.vocab_size),
             caches: (0..self.layers.len())
@@ -196,34 +190,76 @@ impl MetalForward {
             ),
             capacity,
             len: 0,
-        };
+        }
+    }
+
+    /// Appends several positions to the initialized prefix in one GPU submission.
+    /// Prompts compute only the last position's logits; continuations compute every row.
+    pub(crate) fn forward(
+        &self,
+        transformer: &Transformer,
+        output_head: &OutputHead,
+        state: &mut MetalDecodeState,
+        embeddings: &[f32],
+        output_rows: LogitRows,
+    ) -> Vec<f32> {
+        assert!(!embeddings.is_empty());
+        assert_eq!(embeddings.len() % self.hidden_dim, 0);
+        let rows = embeddings.len() / self.hidden_dim;
+        assert!(
+            rows <= state.capacity - state.len,
+            "Metal decode capacity exceeded"
+        );
         let prompt = self.activations(rows);
         write_shared(&prompt.hidden, embeddings);
         let last_row_bytes = mem::size_of_val(&embeddings[..self.hidden_dim]) as u64;
+        let all_logits = match output_rows {
+            LogitRows::Last => None,
+            LogitRows::All => Some(self.matmul.create_scratch_buffer(rows * self.vocab_size)),
+        };
+        let (output, output_count) = match &all_logits {
+            None => (&state.logits, 1),
+            Some(logits) => (logits, rows),
+        };
 
         let logits = self.run(
             |commands| {
                 let encoder = commands.new_compute_command_encoder();
-                self.encode_layers(encoder, transformer, &prompt, &state, rows, 0);
-                encoder.end_encoding();
-                // Only the last position's hidden state feeds the output head.
-                let blit = commands.new_blit_command_encoder();
-                blit.copy_from_buffer(
-                    &prompt.hidden,
-                    (rows - 1) as u64 * last_row_bytes,
-                    &state.activations.hidden,
-                    0,
-                    last_row_bytes,
-                );
-                blit.end_encoding();
-                let encoder = commands.new_compute_command_encoder();
-                self.encode_output_head(encoder, output_head, &state);
-                encoder.end_encoding();
+                self.encode_layers(encoder, transformer, &prompt, state, rows, state.len);
+                match output_rows {
+                    LogitRows::All => {
+                        self.encode_output_head(encoder, output_head, &prompt.hidden, output, rows);
+                        encoder.end_encoding();
+                    }
+                    LogitRows::Last => {
+                        encoder.end_encoding();
+                        // Keep prefill's output-head work limited to the last position.
+                        let blit = commands.new_blit_command_encoder();
+                        blit.copy_from_buffer(
+                            &prompt.hidden,
+                            (rows - 1) as u64 * last_row_bytes,
+                            &state.activations.hidden,
+                            0,
+                            last_row_bytes,
+                        );
+                        blit.end_encoding();
+                        let encoder = commands.new_compute_command_encoder();
+                        self.encode_output_head(
+                            encoder,
+                            output_head,
+                            &state.activations.hidden,
+                            output,
+                            1,
+                        );
+                        encoder.end_encoding();
+                    }
+                }
             },
-            &state,
+            output,
+            output_count,
         );
-        state.len = rows;
-        (state, logits)
+        state.len += rows;
+        logits
     }
 
     pub(crate) fn decode(
@@ -254,20 +290,28 @@ impl MetalForward {
                     1,
                     state.len,
                 );
-                self.encode_output_head(encoder, output_head, state);
+                self.encode_output_head(
+                    encoder,
+                    output_head,
+                    &state.activations.hidden,
+                    &state.logits,
+                    1,
+                );
                 encoder.end_encoding();
             },
-            state,
+            &state.logits,
+            1,
         );
         state.len += 1;
         logits
     }
 
-    /// Encodes into one command buffer, submits it, waits, and reads the state's logits.
+    /// Encodes into one command buffer, submits it, waits, and reads the output logits.
     fn run(
         &self,
         encode: impl FnOnce(&metal::CommandBufferRef),
-        state: &MetalDecodeState,
+        logits: &BufferRef,
+        rows: usize,
     ) -> Vec<f32> {
         objc::rc::autoreleasepool(|| {
             let commands = self.matmul.command_queue().new_command_buffer();
@@ -282,7 +326,7 @@ impl MetalForward {
         });
         // Shared logits are only read after the completion wait above.
         unsafe {
-            std::slice::from_raw_parts(state.logits.contents().cast::<f32>(), self.vocab_size)
+            std::slice::from_raw_parts(logits.contents().cast::<f32>(), rows * self.vocab_size)
         }
         .to_vec()
     }
@@ -474,28 +518,30 @@ impl MetalForward {
         }
     }
 
-    /// Final norm (in place) and output head on the state's single-row hidden buffer.
+    /// Final norm (in place) and output head for the requested rows.
     fn encode_output_head(
         &self,
         encoder: &ComputeCommandEncoderRef,
         output_head: &OutputHead,
-        state: &MetalDecodeState,
+        hidden: &BufferRef,
+        logits: &BufferRef,
+        rows: usize,
     ) {
         self.kernels.encode_rmsnorm(
             encoder,
-            &state.activations.hidden,
+            hidden,
             &self.final_norm.weight,
-            1,
+            rows,
             self.hidden_dim,
             self.final_norm.eps,
         );
         let (weight, _, _) = output_head.metal_parts();
         self.matmul.encode_matmul(
             encoder,
-            &state.activations.hidden,
+            hidden,
             weight,
-            &state.logits,
-            1,
+            logits,
+            rows,
             self.vocab_size,
             self.hidden_dim,
         );
@@ -526,6 +572,24 @@ mod tests {
     const KV_DIM: usize = KV_HEADS * HEAD_DIM;
     const INTERMEDIATE: usize = 96;
     const VOCAB_SIZE: usize = 37;
+
+    fn prefill(
+        forward: &MetalForward,
+        transformer: &Transformer,
+        output_head: &OutputHead,
+        embeddings: &[f32],
+        capacity: usize,
+    ) -> (MetalDecodeState, Vec<f32>) {
+        let mut state = forward.new_state(capacity);
+        let logits = forward.forward(
+            transformer,
+            output_head,
+            &mut state,
+            embeddings,
+            LogitRows::Last,
+        );
+        (state, logits)
+    }
 
     fn random_values(count: usize, seed: &mut u64) -> Vec<f32> {
         (0..count)
@@ -611,6 +675,70 @@ mod tests {
         unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>(), len) }
     }
 
+    #[test]
+    fn metal_batched_continuation_matches_decode_and_restores_the_prefix() {
+        let Some(metal) = crate::matmul::get_metal_ref() else {
+            eprintln!("Metal is unavailable; skipping synthetic batched continuation test");
+            return;
+        };
+        let (transformer, head) = synthetic_model(metal);
+        let forward = MetalForward::new(metal, &transformer, &head)
+            .unwrap()
+            .unwrap();
+        let mut seed = 173;
+        let prompt = random_values(3 * HIDDEN_DIM, &mut seed);
+        let candidate = random_values(5 * HIDDEN_DIM, &mut seed);
+        let (mut reference, _) = prefill(&forward, &transformer, &head, &prompt, 8);
+        let expected: Vec<_> = candidate
+            .as_chunks::<HIDDEN_DIM>()
+            .0
+            .iter()
+            .flat_map(|row| forward.decode(&transformer, &head, &mut reference, row))
+            .collect();
+        let (mut state, _) = prefill(&forward, &transformer, &head, &prompt, 8);
+        let prefix: Vec<_> = state
+            .caches
+            .iter()
+            .map(|cache| {
+                (
+                    shared_prefix(cache.keys(), 3 * KV_DIM).to_vec(),
+                    shared_prefix(cache.values(), 3 * KV_DIM).to_vec(),
+                )
+            })
+            .collect();
+        let actual = forward.forward(
+            &transformer,
+            &head,
+            &mut state,
+            &candidate,
+            crate::output_head::LogitRows::All,
+        );
+        assert_eq!(state.len(), 8);
+        assert_eq!(state.capacity(), 8);
+        let difference = max_abs_difference(&actual, &expected);
+        eprintln!("Metal batched continuation vs decode: max |logit difference|={difference:.9e}");
+        assert!(
+            difference <= 1e-5,
+            "batched continuation differs by {difference:e}"
+        );
+        state.truncate(3);
+        assert_eq!(state.len(), 3);
+        for (cache, (keys, values)) in state.caches.iter().zip(prefix) {
+            assert_eq!(shared_prefix(cache.keys(), keys.len()), keys);
+            assert_eq!(shared_prefix(cache.values(), values.len()), values);
+        }
+        assert_eq!(
+            forward.forward(
+                &transformer,
+                &head,
+                &mut state,
+                &candidate,
+                crate::output_head::LogitRows::All
+            ),
+            actual
+        );
+    }
+
     /// The per-op path (CPU attention, norms and SiLU; each matmul its own Metal submission)
     /// is the previous prefill implementation and the decode reference.
     #[test]
@@ -634,7 +762,7 @@ mod tests {
         let expected = output_head.logits(&hidden[(prompt_len - 1) * HIDDEN_DIM..]);
 
         let (mut state, actual) =
-            forward.prefill(&transformer, &output_head, &embeddings, capacity);
+            prefill(&forward, &transformer, &output_head, &embeddings, capacity);
         assert_eq!(state.len(), prompt_len);
         let max_abs = max_abs_difference(&actual, &expected);
         eprintln!("Metal prefill vs per-op: max abs logit difference = {max_abs:.9e}");

@@ -473,12 +473,23 @@ mod tests {
         let mut full_cache = LayerCache::new(hidden_dim);
         let full_output = attention.forward(&x, 3, 0, &mut full_cache);
 
-        let mut incremental_cache = LayerCache::new(hidden_dim);
-        let _ = attention.forward(&x[..2 * hidden_dim], 2, 0, &mut incremental_cache);
-        let incremental_output =
-            attention.forward(&x[2 * hidden_dim..], 1, 2, &mut incremental_cache);
+        for prefix_len in [1, 2] {
+            let mut incremental_cache = LayerCache::new(hidden_dim);
+            let _ = attention.forward(
+                &x[..prefix_len * hidden_dim],
+                prefix_len,
+                0,
+                &mut incremental_cache,
+            );
+            let incremental_output = attention.forward(
+                &x[prefix_len * hidden_dim..],
+                3 - prefix_len,
+                prefix_len,
+                &mut incremental_cache,
+            );
 
-        assert_vec_close(&incremental_output, &full_output[2 * hidden_dim..]);
+            assert_vec_close(&incremental_output, &full_output[prefix_len * hidden_dim..]);
+        }
     }
 
     #[test]

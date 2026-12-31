@@ -6,7 +6,8 @@ use crate::gpt2::{Gpt2, Gpt2Block, LayerNorm, split_qkv};
 use crate::kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 use crate::metal_forward::{MetalDecodeState, MetalForward};
-use crate::output_head::OutputHead;
+use crate::output_head::{LogitRows, OutputHead};
+use crate::prompt::Prompt;
 use crate::rmsnorm::RmsNorm;
 use crate::safetensors::TensorStore;
 use crate::sampler::Sampler;
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 const INT4_BLOCK_SIZE: usize = 32;
@@ -79,6 +81,7 @@ pub struct Model {
 enum Network {
     Qwen3 {
         transformer: Transformer,
+        context_length: Option<usize>,
         #[cfg(target_os = "macos")]
         metal: Option<MetalForward>,
     },
@@ -88,7 +91,7 @@ enum Network {
 impl Network {
     fn context_length(&self) -> Option<usize> {
         match self {
-            Self::Qwen3 { .. } => None,
+            Self::Qwen3 { context_length, .. } => *context_length,
             Self::Gpt2(gpt2) => Some(gpt2.context_length),
         }
     }
@@ -106,6 +109,7 @@ struct ModelConfig {
     rope_theta: f32,
     vocab_size: usize,
     tie_word_embeddings: bool,
+    max_position_embeddings: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,10 +118,28 @@ enum Quantization {
     Int4,
 }
 
-enum DecodeCache {
+pub(crate) enum DecodeCache {
     Cpu(KvCache),
     #[cfg(target_os = "macos")]
     Metal(MetalDecodeState),
+}
+
+impl DecodeCache {
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Cpu(cache) => cache.truncate(len),
+            #[cfg(target_os = "macos")]
+            Self::Metal(state) => state.truncate(len),
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> Option<usize> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(target_os = "macos")]
+            Self::Metal(state) => Some(state.capacity()),
+        }
+    }
 }
 
 impl Model {
@@ -293,6 +315,7 @@ impl Model {
             embedding,
             network: Network::Qwen3 {
                 transformer,
+                context_length: config.max_position_embeddings,
                 #[cfg(target_os = "macos")]
                 metal,
             },
@@ -427,86 +450,111 @@ impl Model {
         KvCache::new(self.num_layers, self.kv_dim)
     }
 
+    /// Caches `text` for scoring continuations. See [`Prompt`] for details and an example.
+    /// The returned handle owns a clone of this `Arc`.
+    pub fn prompt(self: &Arc<Self>, text: &str) -> io::Result<Prompt> {
+        Prompt::new(Arc::clone(self), text)
+    }
+
+    pub(crate) fn tokenizer(&self) -> &PyxisTokenizer {
+        &self.tokenizer
+    }
+
+    pub(crate) fn context_length(&self) -> Option<usize> {
+        self.network.context_length()
+    }
+
     fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
-        let embedding = self.embedding.lookup(token_id as usize);
-        match (&self.network, cache) {
-            (
-                Network::Qwen3 {
-                    transformer,
-                    #[cfg(target_os = "macos")]
-                        metal: None,
-                },
-                DecodeCache::Cpu(cache),
-            ) => {
-                let mut x = embedding.to_vec();
-                transformer.forward(&mut x, 1, start_pos, cache);
-                self.output_head.logits(&x)
-            }
-            (Network::Gpt2(gpt2), DecodeCache::Cpu(cache)) => {
-                let mut x = embedding.to_vec();
-                gpt2.forward(&mut x, 1, start_pos, cache);
-                self.output_head.logits(&x)
-            }
-            #[cfg(target_os = "macos")]
-            (
-                Network::Qwen3 {
-                    transformer,
-                    metal: Some(forward),
-                },
-                DecodeCache::Metal(state),
-            ) => {
-                assert_eq!(state.len(), start_pos);
-                forward.decode(transformer, &self.output_head, state, embedding)
-            }
-            #[cfg(target_os = "macos")]
-            _ => panic!("decode cache does not match network backend"),
+        #[cfg(target_os = "macos")]
+        if let (
+            Network::Qwen3 {
+                transformer,
+                metal: Some(forward),
+                ..
+            },
+            DecodeCache::Metal(state),
+        ) = (&self.network, &mut *cache)
+        {
+            assert_eq!(state.len(), start_pos);
+            let embedding = self.embedding.lookup(token_id as usize);
+            return forward.decode(transformer, &self.output_head, state, embedding);
         }
+        self.forward_tokens(&[token_id], start_pos, cache, LogitRows::Last)
     }
 
     /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
     /// plus the logits for the token after the prompt.
-    fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+    pub(crate) fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = max_tokens;
+        let mut cache = match &self.network {
+            #[cfg(target_os = "macos")]
+            Network::Qwen3 {
+                metal: Some(forward),
+                ..
+            } => {
+                let capacity = token_ids.len().saturating_add(max_tokens);
+                let capacity = self
+                    .context_length()
+                    .map_or(capacity, |limit| capacity.min(limit));
+                DecodeCache::Metal(forward.new_state(capacity))
+            }
+            _ => DecodeCache::Cpu(self.new_kv_cache()),
+        };
+        let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last);
+        (cache, logits)
+    }
+
+    /// Runs tokens from `start_pos`, returning row-major logits for every position when
+    /// `rows` is `All`. Prefill uses the same path with only the last output row.
+    pub(crate) fn forward_tokens(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+        cache: &mut DecodeCache,
+        rows: LogitRows,
+    ) -> Vec<f32> {
         assert!(!token_ids.is_empty());
         let seq_len = token_ids.len();
         let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
         for token_id in token_ids {
             x.extend_from_slice(self.embedding.lookup(*token_id as usize));
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = max_tokens;
-        let kv_cache = match &self.network {
+        match (&self.network, cache) {
             #[cfg(target_os = "macos")]
-            Network::Qwen3 {
-                transformer,
-                metal: Some(forward),
-            } => {
-                let capacity = seq_len
-                    .checked_add(max_tokens)
-                    .expect("Metal decode capacity overflow: prompt length + max tokens");
-                let (state, logits) = forward.prefill(transformer, &self.output_head, &x, capacity);
-                return (DecodeCache::Metal(state), logits);
+            (
+                Network::Qwen3 {
+                    transformer,
+                    metal: Some(forward),
+                    ..
+                },
+                DecodeCache::Metal(state),
+            ) => {
+                assert_eq!(state.len(), start_pos);
+                return forward.forward(transformer, &self.output_head, state, &x, rows);
             }
-            Network::Qwen3 {
-                transformer,
-                #[cfg(target_os = "macos")]
-                    metal: None,
-            } => {
-                let mut cache = self.new_kv_cache();
-                transformer.forward(&mut x, seq_len, 0, &mut cache);
-                cache
+            (
+                Network::Qwen3 {
+                    transformer,
+                    #[cfg(target_os = "macos")]
+                        metal: None,
+                    ..
+                },
+                DecodeCache::Cpu(cache),
+            ) => {
+                transformer.forward(&mut x, seq_len, start_pos, cache);
             }
-            Network::Gpt2(gpt2) => {
-                let mut cache = self.new_kv_cache();
-                gpt2.forward(&mut x, seq_len, 0, &mut cache);
-                cache
+            (Network::Gpt2(gpt2), DecodeCache::Cpu(cache)) => {
+                gpt2.forward(&mut x, seq_len, start_pos, cache);
             }
+            #[cfg(target_os = "macos")]
+            _ => panic!("decode cache does not match network backend"),
+        }
+        let hidden = match rows {
+            LogitRows::Last => &x[(seq_len - 1) * self.hidden_dim..],
+            LogitRows::All => &x,
         };
-        let decode_cache = DecodeCache::Cpu(kv_cache);
-        let last_start = (seq_len - 1) * self.hidden_dim;
-        let logits = self
-            .output_head
-            .logits(&x[last_start..last_start + self.hidden_dim]);
-        (decode_cache, logits)
+        self.output_head.logits_for_rows(hidden)
     }
 
     /// Returns the logits that predict each of `forced`, feeding `forced` itself
@@ -528,7 +576,7 @@ impl Model {
                     .len()
                     .checked_add(num_tokens - 1)
                     .is_some_and(|positions| positions <= limit),
-                "GPT-2 context length {limit} exceeded: prompt length {} + {num_tokens} output tokens - 1 positions",
+                "context length {limit} exceeded: prompt length {} + {num_tokens} output tokens - 1 positions",
                 prompt_ids.len()
             );
         }
@@ -698,7 +746,7 @@ impl Model {
         self.network.context_length().map_or(requested, |limit| {
             assert!(
                 prompt_len <= limit,
-                "GPT-2 prompt length {prompt_len} exceeds context length {limit}"
+                "prompt length {prompt_len} exceeds context length {limit}"
             );
             requested.min(limit - prompt_len)
         })
@@ -820,6 +868,9 @@ fn config_from_gguf(gguf: &GgufFile) -> io::Result<ModelConfig> {
         rope_theta,
         vocab_size,
         tie_word_embeddings: gguf.tensor_info("output.weight").is_none(),
+        max_position_embeddings: gguf
+            .get_u32(&format!("{arch}.context_length"))
+            .map(|value| value as usize),
     })
 }
 
@@ -977,6 +1028,76 @@ mod tests {
         assert_eq!(config.rope_theta, 1_000_000.0);
         assert_eq!(config.vocab_size, 151_936);
         assert!(config.tie_word_embeddings);
+        assert_eq!(config.max_position_embeddings, None);
+    }
+
+    #[test]
+    fn model_config_reads_optional_context_length() {
+        let config: ModelConfig = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "intermediate_size": 12,
+            "rms_norm_eps": 0.000001,
+            "rope_theta": 1000000.0,
+            "vocab_size": 5,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 1024
+        }))
+        .unwrap();
+        assert_eq!(config.max_position_embeddings, Some(1024));
+    }
+
+    #[test]
+    fn gguf_config_reads_optional_architecture_context_length() {
+        use crate::gguf::{GgmlType, GgufTensorInfo, GgufValue};
+        // Parse an empty file, then supply only the metadata needed by the config reader.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.resize(32, 0);
+        fs::write(file.path(), bytes).unwrap();
+        let mut gguf = GgufFile::parse(file.path()).unwrap();
+        gguf.metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("qwen3".into()),
+        );
+        for (key, value) in [
+            ("embedding_length", 8),
+            ("block_count", 2),
+            ("attention.head_count", 2),
+            ("attention.head_count_kv", 1),
+            ("feed_forward_length", 12),
+        ] {
+            gguf.metadata
+                .insert(format!("qwen3.{key}"), GgufValue::U32(value));
+        }
+        gguf.metadata.insert(
+            "qwen3.attention.layer_norm_rms_epsilon".into(),
+            GgufValue::F32(1e-6),
+        );
+        gguf.metadata
+            .insert("qwen3.rope.freq_base".into(), GgufValue::F32(1_000_000.0));
+        gguf.tensors.push(GgufTensorInfo {
+            name: "token_embd.weight".into(),
+            dims: vec![8, 5],
+            tensor_type: GgmlType::F32,
+            offset: 0,
+        });
+        assert_eq!(
+            config_from_gguf(&gguf).unwrap().max_position_embeddings,
+            None
+        );
+        gguf.metadata
+            .insert("qwen3.context_length".into(), GgufValue::U32(1024));
+        assert_eq!(
+            config_from_gguf(&gguf).unwrap().max_position_embeddings,
+            Some(1024)
+        );
     }
 
     #[test]
