@@ -1,8 +1,9 @@
 //! Rounding-level noise injection, used only to measure the model's fp-noise envelope.
 //!
-//! When enabled, every op output on the CPU path (matmul, rmsnorm, RoPE, attention
-//! scores/probabilities/outputs, SiLU·up, residual add) moves by exactly one ulp, up or down,
-//! chosen by a seeded hash. Disabled (the default), `perturb` returns after one atomic load and
+//! When enabled, every op output on the CPU path (matmul, normalization, RoPE, attention
+//! scores/probabilities/outputs, activations, bias/position adds, residual add) moves by
+//! exactly one ulp, up or down, chosen by a seeded hash. Disabled (the default), `perturb`
+//! returns after one atomic load and
 //! the arithmetic is untouched. The state is process-global: enable it only in a test binary
 //! that runs nothing else concurrently.
 

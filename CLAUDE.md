@@ -8,7 +8,10 @@ inference pipeline is implemented entirely from first principles.
 
 ## Architecture
 
-The inference pipeline follows the standard transformer flow:
+`Model` dispatches once at load time: GGUF `general.architecture=gpt2`
+selects GPT-2; other models follow the existing Qwen3 path.
+
+The Qwen3 inference pipeline follows the standard transformer flow:
 
 ```
 Input text
@@ -19,11 +22,19 @@ Input text
       → Residual connection
       → RMSNorm → FFN (gate + up → SiLU → down)
       → Residual connection
-  → Output head (embedding matrix, transposed)
+  → Final RMSNorm
+  → Output head (separate weights or tied to token embeddings)
   → Sampling (temperature, top-p, repetition penalty)
   → Output token
   → Repeat (with KV cache)
 ```
+
+GPT-2 (`src/gpt2.rs`) adds learned position embeddings to token embeddings,
+then runs LayerNorm → biased Q/K/V attention → residual, followed by
+LayerNorm → biased up projection → tanh GELU → biased down projection → residual.
+It ends with LayerNorm and the output head. QKV weights and biases are split at
+load time. GPT-2 has no RoPE or Q/K normalization, and reuses the CPU matmul,
+KV cache, and scaled dot-product attention loop. Its output head uses `output.weight`.
 
 Matmul dispatch: rayon parallel → NEON SIMD dot product (CPU),
 or Metal compute shader with persistent GPU buffers.
@@ -32,14 +43,15 @@ or Metal compute shader with persistent GPU buffers.
 
 - **CPU + Metal GPU**: CPU path with rayon multi-threaded matmul
   and NEON SIMD dot product. Metal GPU compute shader for matmul
-  with persistent GPU buffers for weights.
-- **Quantization**: Supports BF16, int8, and int4 weight
+  with persistent GPU buffers for weights. GPT-2 currently supports CPU only.
+- **Quantization**: Qwen3 supports BF16, int8, and int4 weight
   quantization (self-quantized at load time).
 - **Safetensors + GGUF formats**: Model weights can be loaded from
   HuggingFace safetensors files or GGUF format.
 - **Tokenizer**: Uses the `tokenizers` crate (HuggingFace) for BPE.
   Not reimplemented — the transformer itself is where the learning
   value is.
+  GPT-2 constructs its tokenizer from GGUF metadata; Qwen3 uses `tokenizer.json`.
 - **KV cache**: Required for usable autoregressive generation.
   Without it, generation is O(n²) per token.
 
@@ -51,10 +63,15 @@ cargo nextest run    # or cargo test
 cargo clippy -- -D warnings
 ```
 
-## Target Model
+## Target Models
 
 Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
-vocabulary). The model files are:
+vocabulary), and zenz-v3.2-small (GPT-2: 12 layers, 768 hidden dimensions,
+3072 FFN dimensions, 12 attention heads, 6000-token vocabulary, 1024 positions).
+GPT-2 loads GGUF tensors into F32 CPU weights. Its generation loops stop at the
+learned position limit.
+
+The Qwen3 model files are:
 
 ```
 config.json            # architecture (num_layers, hidden_size, etc.)

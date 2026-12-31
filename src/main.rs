@@ -4,12 +4,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: pyxis <model-dir> [prompt] [--bench] [--bench-tokens N] [--quantize] [--quantize-int4] [--metal] [--show-tensors]"
+            "Usage: pyxis <model-dir|model.gguf> [prompt] [--bench] [--bench-tokens N] [--quantize] [--quantize-int4] [--metal] [--show-tensors]"
         );
         std::process::exit(1);
     }
 
-    let model_dir = &args[1];
+    let model_path = Path::new(&args[1]);
     let bench_mode = args.iter().any(|arg| arg == "--bench");
     let use_metal = args.iter().any(|arg| arg == "--metal");
     let show_tensors = args.iter().any(|arg| arg == "--show-tensors");
@@ -49,7 +49,6 @@ fn main() {
         })
         .map_or("Hello", |(_, s)| s.as_str());
 
-    let model_path = Path::new(model_dir);
     if show_tensors {
         if pyxis::model::is_gguf_path(model_path) {
             let gguf = pyxis::gguf::GgufFile::parse(model_path).expect("Failed to parse GGUF file");

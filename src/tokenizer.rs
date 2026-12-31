@@ -101,7 +101,7 @@ impl PyxisTokenizer {
     }
 }
 
-fn gguf_strings<'a>(gguf: &'a GgufFile, key: &str) -> io::Result<Vec<&'a str>> {
+pub(crate) fn gguf_strings<'a>(gguf: &'a GgufFile, key: &str) -> io::Result<Vec<&'a str>> {
     let Some(GgufValue::Array(values)) = gguf.metadata.get(key) else {
         return Err(invalid_data(format!("GGUF {key} must be a string array")));
     };
