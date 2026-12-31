@@ -567,6 +567,8 @@ fn checked_byte_len(n_elements: usize, element_size: usize) -> io::Result<usize>
         .ok_or_else(|| invalid_data("tensor byte length overflow"))
 }
 
-fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+pub(crate) fn invalid_data(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
