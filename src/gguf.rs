@@ -30,6 +30,8 @@ pub enum GgmlType {
     F32,
     F16,
     Q8_0,
+    Q5_K,
+    Q6_K,
     BF16,
 }
 
@@ -146,6 +148,15 @@ impl GgufFile {
             GgmlType::F16 => self.read_f16_tensor(data_start, n_elements),
             GgmlType::BF16 => self.read_bf16_tensor(data_start, n_elements),
             GgmlType::Q8_0 => self.read_q8_0_tensor(data_start, n_elements),
+            GgmlType::Q5_K | GgmlType::Q6_K
+                if info.dims.first().is_none_or(|row| !row.is_multiple_of(256)) =>
+            {
+                Err(invalid_data(
+                    "Q5_K and Q6_K tensor row length must be a multiple of 256",
+                ))
+            }
+            GgmlType::Q5_K => self.read_q5_k_tensor(data_start, n_elements),
+            GgmlType::Q6_K => self.read_q6_k_tensor(data_start, n_elements),
         }
     }
 
@@ -172,7 +183,9 @@ impl GgufFile {
                 ))
             }
             GgmlType::Q8_0 => self.read_q8_0_weights(data_start, n_elements),
-            GgmlType::F32 | GgmlType::F16 => Ok(Weights::F32(self.tensor_f32(name)?)),
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Q5_K | GgmlType::Q6_K => {
+                Ok(Weights::F32(self.tensor_f32(name)?))
+            }
         }
     }
 
@@ -278,6 +291,71 @@ impl GgufFile {
         })
     }
 
+    fn read_q5_k_tensor(&self, start: u64, n_elements: usize) -> io::Result<Vec<f32>> {
+        let block_size = 256;
+        let bytes_per_block = 176;
+        let n_blocks = n_elements / block_size;
+        let byte_len = checked_byte_len(n_blocks, bytes_per_block)?;
+        let bytes = self.tensor_bytes(start, byte_len)?;
+
+        let mut result = Vec::with_capacity(n_elements);
+        for block in bytes.chunks_exact(bytes_per_block) {
+            let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
+            let scales = &block[4..16];
+            let qh = &block[16..48];
+            let qs = &block[48..];
+
+            for j in 0..8 {
+                let (ls, lm) = if j < 4 {
+                    (scales[j] & 63, scales[j + 4] & 63)
+                } else {
+                    (
+                        (scales[j + 4] & 0x0f) | ((scales[j - 4] >> 6) << 4),
+                        (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+                    )
+                };
+                let scale = d * f32::from(ls);
+                let min = dmin * f32::from(lm);
+                for (l, &high) in qh.iter().enumerate() {
+                    let low = (qs[(j / 2) * 32 + l] >> (4 * (j % 2))) & 0x0f;
+                    let quant = low | (((high >> j) & 1) << 4);
+                    result.push(scale * f32::from(quant) - min);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn read_q6_k_tensor(&self, start: u64, n_elements: usize) -> io::Result<Vec<f32>> {
+        let block_size = 256;
+        let bytes_per_block = 210;
+        let n_blocks = n_elements / block_size;
+        let byte_len = checked_byte_len(n_blocks, bytes_per_block)?;
+        let bytes = self.tensor_bytes(start, byte_len)?;
+
+        let mut result = Vec::with_capacity(n_elements);
+        for block in bytes.chunks_exact(bytes_per_block) {
+            let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
+            let ql = &block[..128];
+            let qh = &block[128..192];
+            let scales = &block[192..208];
+
+            for j in 0..8 {
+                let half = j / 4;
+                let group = j % 4;
+                for l in 0..32 {
+                    let low = (ql[half * 64 + (group % 2) * 32 + l] >> (4 * (group / 2))) & 0x0f;
+                    let high = (qh[half * 32 + l] >> (2 * group)) & 3;
+                    let quant = (low | (high << 4)) as i8 - 32;
+                    let scale = d * f32::from(scales[j * 2 + l / 16] as i8);
+                    result.push(scale * f32::from(quant));
+                }
+            }
+        }
+        Ok(result)
+    }
+
     fn tensor_bytes(&self, start: u64, byte_len: usize) -> io::Result<&[u8]> {
         let start = u64_to_usize(start, "tensor start offset")?;
         let end = start.checked_add(byte_len).ok_or_else(|| {
@@ -361,6 +439,8 @@ impl GgmlType {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             8 => Ok(Self::Q8_0),
+            13 => Ok(Self::Q5_K),
+            14 => Ok(Self::Q6_K),
             28 => Ok(Self::BF16),
             _ => Err(invalid_data(format!(
                 "unsupported GGML tensor type: {value}"

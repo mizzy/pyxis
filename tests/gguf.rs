@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use pyxis::gguf::{GgmlType, GgufFile};
@@ -51,6 +51,191 @@ fn write_minimal_gguf(
     file.write_all(&vec![0; data_offset - header_len])
         .expect("write padding");
     file.write_all(data).expect("write tensor data");
+}
+
+fn pack_q5_k_block(
+    d: f32,
+    dmin: f32,
+    scales: [u8; 8],
+    mins: [u8; 8],
+    values: &[u8; 256],
+) -> [u8; 176] {
+    let mut block = [0u8; 176];
+    block[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    block[2..4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+    for j in 0..4 {
+        block[4 + j] = scales[j] | ((scales[j + 4] >> 4) << 6);
+        block[8 + j] = mins[j] | ((mins[j + 4] >> 4) << 6);
+        block[12 + j] = (scales[j + 4] & 15) | ((mins[j + 4] & 15) << 4);
+    }
+    for (i, &value) in values.iter().enumerate() {
+        let subblock = i / 32;
+        block[16 + i % 32] |= (value >> 4) << subblock;
+        block[48 + (i / 64) * 32 + i % 32] |= (value & 15) << (4 * (subblock % 2));
+    }
+    block
+}
+
+fn pack_q6_k_block(d: f32, scales: [i8; 16], values: &[i8; 256]) -> [u8; 210] {
+    let mut block = [0u8; 210];
+    for (i, &value) in values.iter().enumerate() {
+        let quant = (value + 32) as u8;
+        let half = i / 128;
+        let group = (i % 128) / 32;
+        let lane = i % 32;
+        block[half * 64 + (group % 2) * 32 + lane] |= (quant & 15) << (4 * (group / 2));
+        block[128 + half * 32 + lane] |= (quant >> 4) << (2 * group);
+    }
+    for (i, &scale) in scales.iter().enumerate() {
+        block[192 + i] = scale as u8;
+    }
+    block[208..].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    block
+}
+
+#[test]
+fn q5_k_dequantize_known_values_and_weights() {
+    let mut file = tempfile::NamedTempFile::new().expect("create temp file");
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for (d, dmin, scales, mins, offset) in [
+        (
+            0.5,
+            0.25,
+            [1, 17, 33, 63, 47, 31, 50, 0],
+            [62, 34, 18, 5, 49, 23, 0, 45],
+            0,
+        ),
+        (
+            0.125,
+            0.5,
+            [60, 36, 20, 4, 25, 41, 9, 57],
+            [3, 19, 35, 51, 13, 29, 45, 61],
+            11,
+        ),
+    ] {
+        let quants = std::array::from_fn(|i| ((i * 7 + (i / 32) * 11 + offset) % 32) as u8);
+        data.extend_from_slice(&pack_q5_k_block(d, dmin, scales, mins, &quants));
+        expected.extend(quants.iter().enumerate().map(|(i, &quant)| {
+            d * f32::from(scales[i / 32]) * f32::from(quant) - dmin * f32::from(mins[i / 32])
+        }));
+    }
+    write_minimal_gguf(&mut file, "q5.weight", &[512], 13, &data);
+    file.flush().expect("flush gguf");
+
+    let gguf = GgufFile::parse(file.path()).expect("parse q5 gguf");
+    let values = gguf.tensor_f32("q5.weight").expect("read q5 tensor");
+    assert_eq!(values, expected);
+
+    let Weights::F32(values) = gguf.tensor_weights("q5.weight").expect("read q5 weights") else {
+        panic!("expected f32 weights");
+    };
+    assert_eq!(values, expected);
+}
+
+#[test]
+fn q6_k_dequantize_known_values_and_weights() {
+    let mut file = tempfile::NamedTempFile::new().expect("create temp file");
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for (d, scales, offset) in [
+        (
+            0.25,
+            [
+                -128, -63, -31, -17, -1, 0, 1, 17, 31, 47, 63, 79, 95, 111, 126, 127,
+            ],
+            0,
+        ),
+        (
+            0.125,
+            [
+                127, 113, 97, 81, 65, 49, 33, 17, 1, -15, -31, -47, -63, -79, -95, -127,
+            ],
+            23,
+        ),
+    ] {
+        let quants = std::array::from_fn(|i| ((i * 13 + (i / 16) * 7 + offset) % 64) as i8 - 32);
+        data.extend_from_slice(&pack_q6_k_block(d, scales, &quants));
+        expected.extend(
+            quants
+                .iter()
+                .enumerate()
+                .map(|(i, &quant)| d * f32::from(scales[i / 16]) * f32::from(quant)),
+        );
+    }
+    write_minimal_gguf(&mut file, "q6.weight", &[256, 2], 14, &data);
+    file.flush().expect("flush gguf");
+
+    let gguf = GgufFile::parse(file.path()).expect("parse q6 gguf");
+    let values = gguf.tensor_f32("q6.weight").expect("read q6 tensor");
+    assert_eq!(values, expected);
+
+    let Weights::F32(values) = gguf.tensor_weights("q6.weight").expect("read q6 weights") else {
+        panic!("expected f32 weights");
+    };
+    assert_eq!(values, expected);
+}
+
+#[test]
+fn k_quantized_tensors_reject_invalid_row_lengths() {
+    for (tensor_type, block_bytes) in [(13, 176), (14, 210)] {
+        for dims in [&[128, 2][..], &[257][..], &[][..]] {
+            let mut file = tempfile::NamedTempFile::new().expect("create temp file");
+            write_minimal_gguf(
+                &mut file,
+                "invalid.weight",
+                dims,
+                tensor_type,
+                &vec![0; block_bytes * 2],
+            );
+            file.flush().expect("flush gguf");
+
+            let gguf = GgufFile::parse(file.path()).expect("parse gguf");
+            let error = gguf
+                .tensor_f32("invalid.weight")
+                .expect_err("reject invalid tensor row");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            let error = gguf
+                .tensor_weights("invalid.weight")
+                .expect_err("reject invalid weights row");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+}
+
+#[test]
+fn k_quantized_tensors_reject_truncated_data() {
+    for (tensor_type, block_bytes) in [(13, 176), (14, 210)] {
+        let mut file = tempfile::NamedTempFile::new().expect("create temp file");
+        write_minimal_gguf(
+            &mut file,
+            "truncated.weight",
+            &[256, 2],
+            tensor_type,
+            &vec![0; block_bytes * 2 - 1],
+        );
+        file.flush().expect("flush gguf");
+
+        let gguf = GgufFile::parse(file.path()).expect("parse gguf");
+        let error = gguf
+            .tensor_f32("truncated.weight")
+            .expect_err("reject truncated tensor data");
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        let error = gguf
+            .tensor_weights("truncated.weight")
+            .expect_err("reject truncated weights data");
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    }
+}
+
+#[test]
+fn parse_rejects_unsupported_q4_k_type() {
+    let mut file = tempfile::NamedTempFile::new().expect("create temp file");
+    write_minimal_gguf(&mut file, "q4.weight", &[256], 12, &[0; 144]);
+    file.flush().expect("flush gguf");
+
+    let error = GgufFile::parse(file.path()).expect_err("reject unsupported q4 type");
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
 
 #[test]
