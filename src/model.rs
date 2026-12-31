@@ -6,6 +6,8 @@ use crate::gpt2::{Gpt2, Gpt2Block, LayerNorm, split_qkv};
 use crate::kv_cache::KvCache;
 #[cfg(target_os = "macos")]
 use crate::metal_forward::{MetalDecodeState, MetalForward};
+#[cfg(target_os = "macos")]
+use crate::metal_gpt2::{MetalGpt2, MetalGpt2State};
 use crate::output_head::{LogitRows, OutputHead};
 use crate::prompt::Prompt;
 use crate::rmsnorm::RmsNorm;
@@ -86,6 +88,8 @@ enum Network {
         metal: Option<MetalForward>,
     },
     Gpt2(Gpt2),
+    #[cfg(target_os = "macos")]
+    Gpt2Metal(MetalGpt2),
 }
 
 impl Network {
@@ -93,6 +97,8 @@ impl Network {
         match self {
             Self::Qwen3 { context_length, .. } => *context_length,
             Self::Gpt2(gpt2) => Some(gpt2.context_length),
+            #[cfg(target_os = "macos")]
+            Self::Gpt2Metal(gpt2) => Some(gpt2.context_length),
         }
     }
 }
@@ -122,6 +128,8 @@ pub(crate) enum DecodeCache {
     Cpu(KvCache),
     #[cfg(target_os = "macos")]
     Metal(MetalDecodeState),
+    #[cfg(target_os = "macos")]
+    MetalGpt2(MetalGpt2State),
 }
 
 impl DecodeCache {
@@ -130,6 +138,8 @@ impl DecodeCache {
             Self::Cpu(cache) => cache.truncate(len),
             #[cfg(target_os = "macos")]
             Self::Metal(state) => state.truncate(len),
+            #[cfg(target_os = "macos")]
+            Self::MetalGpt2(state) => state.truncate(len),
         }
     }
 
@@ -138,11 +148,16 @@ impl DecodeCache {
             Self::Cpu(_) => None,
             #[cfg(target_os = "macos")]
             Self::Metal(state) => Some(state.capacity()),
+            #[cfg(target_os = "macos")]
+            Self::MetalGpt2(state) => Some(state.capacity()),
         }
     }
 }
 
 impl Model {
+    /// Loads a model, falling back to the CPU if `use_metal` is true but Metal is
+    /// unavailable. Check [`Self::uses_metal`] for the loaded backend. GPT-2 on Metal
+    /// requantizes matrices to int8, so its scores differ slightly from the CPU.
     pub fn load(model_path: &Path, quantize: Option<&str>, use_metal: bool) -> io::Result<Self> {
         let quantization = quantize.map(parse_quantization).transpose()?;
         let (tokenizer, config, tensor_store) = if is_gguf_path(model_path) {
@@ -332,12 +347,6 @@ impl Model {
         quantization: Option<Quantization>,
         use_metal: bool,
     ) -> io::Result<Self> {
-        if use_metal {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "GPT-2 on Metal is not supported yet",
-            ));
-        }
         if quantization.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -393,32 +402,46 @@ impl Model {
             )?;
             let qkv_bias = gpt2_tensor(&gguf, &format!("{prefix}.attn_qkv.bias"), &[qkv_dim])?;
             let qkv = split_qkv(&qkv_weight, &qkv_bias, hidden)
-                .map(|(weight, bias)| (Weights::F32(weight), bias));
+                .map(|(weight, bias)| (gpt2_weights(weight, hidden, use_metal), bias));
+            drop(qkv_weight);
+            drop(qkv_bias);
             blocks.push(Gpt2Block {
                 attn_norm: load_norm(&format!("{prefix}.attn_norm"))?,
                 qkv,
-                attn_output: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.attn_output.weight"),
-                    &[hidden, hidden],
-                )?),
+                attn_output: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.attn_output.weight"),
+                        &[hidden, hidden],
+                    )?,
+                    hidden,
+                    use_metal,
+                ),
                 attn_output_bias: gpt2_tensor(
                     &gguf,
                     &format!("{prefix}.attn_output.bias"),
                     &[hidden],
                 )?,
                 ffn_norm: load_norm(&format!("{prefix}.ffn_norm"))?,
-                ffn_up: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.ffn_up.weight"),
-                    &[hidden, intermediate],
-                )?),
+                ffn_up: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_up.weight"),
+                        &[hidden, intermediate],
+                    )?,
+                    hidden,
+                    use_metal,
+                ),
                 ffn_up_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_up.bias"), &[intermediate])?,
-                ffn_down: Weights::F32(gpt2_tensor(
-                    &gguf,
-                    &format!("{prefix}.ffn_down.weight"),
-                    &[intermediate, hidden],
-                )?),
+                ffn_down: gpt2_weights(
+                    gpt2_tensor(
+                        &gguf,
+                        &format!("{prefix}.ffn_down.weight"),
+                        &[intermediate, hidden],
+                    )?,
+                    intermediate,
+                    use_metal,
+                ),
                 ffn_down_bias: gpt2_tensor(&gguf, &format!("{prefix}.ffn_down.bias"), &[hidden])?,
                 hidden_dim: hidden,
                 intermediate_size: intermediate,
@@ -433,17 +456,51 @@ impl Model {
             context_length,
         };
         let output_weight = gpt2_tensor(&gguf, "output.weight", &[hidden, vocab_size])?;
+        let output_head = OutputHead::new(
+            gpt2_weights(output_weight, hidden, use_metal),
+            vocab_size,
+            hidden,
+        );
+        let network = {
+            #[cfg(target_os = "macos")]
+            {
+                if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+                    Network::Gpt2Metal(MetalGpt2::new(metal, network).map_err(io::Error::other)?)
+                } else {
+                    Network::Gpt2(network)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Network::Gpt2(network)
+            }
+        };
         Ok(Self {
             tokenizer,
             embedding: Embedding::new(token_embedding, vocab_size, hidden),
-            network: Network::Gpt2(network),
-            output_head: OutputHead::new(Weights::F32(output_weight), vocab_size, hidden),
+            network,
+            output_head,
             // Use greedy decoding for deterministic GPT-2 conversion.
             sampler: Sampler::new(0.0, 1.0, 1.0),
             hidden_dim: hidden,
             num_layers,
             kv_dim: hidden,
         })
+    }
+
+    /// Returns whether the loaded network runs on Metal.
+    pub fn uses_metal(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                &self.network,
+                Network::Qwen3 { metal: Some(_), .. } | Network::Gpt2Metal(_)
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     pub fn new_kv_cache(&self) -> KvCache {
@@ -464,7 +521,12 @@ impl Model {
         self.network.context_length()
     }
 
-    fn decode_step(&self, token_id: u32, start_pos: usize, cache: &mut DecodeCache) -> Vec<f32> {
+    fn decode_step(
+        &self,
+        token_id: u32,
+        start_pos: usize,
+        cache: &mut DecodeCache,
+    ) -> io::Result<Vec<f32>> {
         #[cfg(target_os = "macos")]
         if let (
             Network::Qwen3 {
@@ -484,7 +546,11 @@ impl Model {
 
     /// Runs the prompt and returns a cache with room for `max_tokens` more positions,
     /// plus the logits for the token after the prompt.
-    pub(crate) fn prefill(&self, token_ids: &[u32], max_tokens: usize) -> (DecodeCache, Vec<f32>) {
+    pub(crate) fn prefill(
+        &self,
+        token_ids: &[u32],
+        max_tokens: usize,
+    ) -> io::Result<(DecodeCache, Vec<f32>)> {
         #[cfg(not(target_os = "macos"))]
         let _ = max_tokens;
         let mut cache = match &self.network {
@@ -499,10 +565,18 @@ impl Model {
                     .map_or(capacity, |limit| capacity.min(limit));
                 DecodeCache::Metal(forward.new_state(capacity))
             }
+            #[cfg(target_os = "macos")]
+            Network::Gpt2Metal(gpt2) => {
+                let capacity = token_ids
+                    .len()
+                    .saturating_add(max_tokens)
+                    .min(gpt2.context_length);
+                DecodeCache::MetalGpt2(gpt2.new_state(capacity))
+            }
             _ => DecodeCache::Cpu(self.new_kv_cache()),
         };
-        let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last);
-        (cache, logits)
+        let logits = self.forward_tokens(token_ids, 0, &mut cache, LogitRows::Last)?;
+        Ok((cache, logits))
     }
 
     /// Runs tokens from `start_pos`, returning row-major logits for every position when
@@ -513,7 +587,7 @@ impl Model {
         start_pos: usize,
         cache: &mut DecodeCache,
         rows: LogitRows,
-    ) -> Vec<f32> {
+    ) -> io::Result<Vec<f32>> {
         assert!(!token_ids.is_empty());
         let seq_len = token_ids.len();
         let mut x = Vec::with_capacity(seq_len * self.hidden_dim);
@@ -548,13 +622,18 @@ impl Model {
                 gpt2.forward(&mut x, seq_len, start_pos, cache);
             }
             #[cfg(target_os = "macos")]
+            (Network::Gpt2Metal(gpt2), DecodeCache::MetalGpt2(state)) => {
+                assert_eq!(state.len(), start_pos);
+                return gpt2.forward(&self.output_head, state, &x, rows);
+            }
+            #[cfg(target_os = "macos")]
             _ => panic!("decode cache does not match network backend"),
         }
         let hidden = match rows {
             LogitRows::Last => &x[(seq_len - 1) * self.hidden_dim..],
             LogitRows::All => &x,
         };
-        self.output_head.logits_for_rows(hidden)
+        Ok(self.output_head.logits_for_rows(hidden))
     }
 
     /// Returns the logits that predict each of `forced`, feeding `forced` itself
@@ -565,10 +644,10 @@ impl Model {
         prompt: &str,
         num_tokens: usize,
         forced: Option<&[u32]>,
-    ) -> (Vec<u32>, Vec<Vec<f32>>) {
+    ) -> io::Result<(Vec<u32>, Vec<Vec<f32>>)> {
         let prompt_ids = self.tokenizer.encode(prompt);
         if prompt_ids.is_empty() || num_tokens == 0 {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if let Some(limit) = self.network.context_length() {
             assert!(
@@ -580,7 +659,7 @@ impl Model {
                 prompt_ids.len()
             );
         }
-        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens);
+        let (mut cache, mut logits) = self.prefill(&prompt_ids, num_tokens)?;
         let mut tokens = Vec::with_capacity(num_tokens);
         let mut all_logits = Vec::with_capacity(num_tokens);
         for index in 0..num_tokens {
@@ -590,20 +669,24 @@ impl Model {
             };
             tokens.push(token);
             let next = (index + 1 < num_tokens)
-                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache));
+                .then(|| self.decode_step(token, prompt_ids.len() + index, &mut cache))
+                .transpose()?;
             all_logits.push(std::mem::replace(&mut logits, next.unwrap_or_default()));
         }
-        (tokens, all_logits)
+        Ok((tokens, all_logits))
     }
 
     /// Greedy decoding that does not stop at EOS, with the logits behind each choice.
     pub fn greedy_with_logits(&self, prompt: &str, num_tokens: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
         self.logits_along(prompt, num_tokens, None)
+            .expect("inference failed")
     }
 
     /// The logits predicting each token of `tokens` when `tokens` follow `prompt`.
     pub fn teacher_forced_logits(&self, prompt: &str, tokens: &[u32]) -> Vec<Vec<f32>> {
-        self.logits_along(prompt, tokens.len(), Some(tokens)).1
+        self.logits_along(prompt, tokens.len(), Some(tokens))
+            .expect("inference failed")
+            .1
     }
 
     /// Generates token IDs using greedy decoding, excluding EOS.
@@ -616,7 +699,9 @@ impl Model {
             return generated_token_ids;
         }
 
-        let (mut decode_cache, logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let mut next_token_id = crate::output_head::argmax(&logits) as u32;
 
         for _ in 0..max_tokens {
@@ -628,7 +713,9 @@ impl Model {
             token_ids.push(next_token_id);
 
             let start_pos = token_ids.len() - 1;
-            let logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            let logits = self
+                .decode_step(next_token_id, start_pos, &mut decode_cache)
+                .expect("inference failed");
             next_token_id = crate::output_head::argmax(&logits) as u32;
         }
 
@@ -644,7 +731,9 @@ impl Model {
             return String::new();
         }
 
-        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, mut logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let mut next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
 
         for _ in 0..max_tokens {
@@ -659,7 +748,9 @@ impl Model {
             token_ids.push(next_token_id);
 
             let start_pos = token_ids.len() - 1;
-            let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+            let mut logits = self
+                .decode_step(next_token_id, start_pos, &mut decode_cache)
+                .expect("inference failed");
             next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
         }
 
@@ -689,16 +780,20 @@ impl Model {
         // submission after loading pays a one-time cost. The sampler is not used, so the
         // timed run below generates exactly what it would without the warm-up.
         let warmup_start = Instant::now();
-        let (mut warmup_cache, warmup_logits) = self.prefill(&token_ids, 1);
+        let (mut warmup_cache, warmup_logits) =
+            self.prefill(&token_ids, 1).expect("inference failed");
         let warmup_prefill_time_ms = elapsed_ms(warmup_start);
         if max_tokens > 0 {
             let token = crate::output_head::argmax(&warmup_logits) as u32;
-            self.decode_step(token, seq_len, &mut warmup_cache);
+            self.decode_step(token, seq_len, &mut warmup_cache)
+                .expect("inference failed");
         }
 
         // Prefill ends with the first logits and a decode-ready cache.
         let prefill_start = Instant::now();
-        let (mut decode_cache, mut logits) = self.prefill(&token_ids, max_tokens);
+        let (mut decode_cache, mut logits) = self
+            .prefill(&token_ids, max_tokens)
+            .expect("inference failed");
         let prefill_time_ms = elapsed_ms(prefill_start);
 
         let mut decode_tokens = 0;
@@ -720,7 +815,9 @@ impl Model {
                 token_ids.push(next_token_id);
 
                 let start_pos = token_ids.len() - 1;
-                let mut logits = self.decode_step(next_token_id, start_pos, &mut decode_cache);
+                let mut logits = self
+                    .decode_step(next_token_id, start_pos, &mut decode_cache)
+                    .expect("inference failed");
                 let sampler_start = Instant::now();
                 next_token_id = self.sampler.sample(&mut logits, &token_ids) as u32;
                 sampler_time_ms += elapsed_ms(sampler_start);
@@ -771,6 +868,21 @@ fn gpt2_tensor(gguf: &GgufFile, name: &str, dims: &[usize]) -> io::Result<Vec<f3
         )));
     }
     gguf.tensor_f32(name)
+}
+
+fn gpt2_weights(values: Vec<f32>, in_features: usize, use_metal: bool) -> Weights {
+    #[cfg(target_os = "macos")]
+    if use_metal && let Some(metal) = crate::matmul::get_metal_ref() {
+        let weight = if in_features.is_multiple_of(32) {
+            Weights::quantize_int8(&values, 32)
+        } else {
+            Weights::F32(values)
+        };
+        return weight.to_metal(metal, in_features);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (in_features, use_metal);
+    Weights::F32(values)
 }
 
 fn maybe_metal_weights(weights: Weights, use_metal: bool, in_features: usize) -> Weights {

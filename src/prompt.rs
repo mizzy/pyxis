@@ -42,7 +42,7 @@ impl Prompt {
         {
             return Err(invalid_input("prompt exceeds context length"));
         }
-        let (cache, logits) = model.prefill(&tokens, METAL_HEADROOM);
+        let (cache, logits) = model.prefill(&tokens, METAL_HEADROOM)?;
         Ok(Self {
             model,
             tokens,
@@ -56,6 +56,7 @@ impl Prompt {
     /// prompt-plus-candidate sequences exceeding the context length are `InvalidInput`.
     /// All candidates are validated before inference; one invalid candidate fails
     /// the whole call. The cached prompt is preserved on both success and error.
+    /// A GPU failure returns an error of kind [`io::ErrorKind::Other`].
     /// Nothing is printed.
     pub fn score(&mut self, candidates: &[&str]) -> io::Result<Vec<f64>> {
         if candidates.is_empty() {
@@ -78,14 +79,14 @@ impl Prompt {
             })
             .collect::<io::Result<_>>()?;
 
-        // All fallible work precedes cache mutation. Grow once for the longest candidate.
+        // Grow once for the longest candidate; keep the old prompt if prefill fails.
         let longest = candidates.iter().map(Vec::len).max().unwrap();
         if self
             .cache
             .capacity()
             .is_some_and(|capacity| self.tokens.len() + longest > capacity)
         {
-            (self.cache, self.logits) = self.model.prefill(&self.tokens, longest);
+            (self.cache, self.logits) = self.model.prefill(&self.tokens, longest)?;
         }
         let vocab_size = self.logits.len();
         let eos = self.model.tokenizer().eos_token_id();
@@ -101,6 +102,7 @@ impl Prompt {
                 LogitRows::All,
             );
             self.cache.truncate(self.tokens.len());
+            let logits = logits?;
 
             // Each vocabulary reduction is independent; sum the results in token order.
             let probabilities: Vec<f64> = (0..=tokens.len())

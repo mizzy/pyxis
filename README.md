@@ -15,9 +15,10 @@ constellation), part of the ancient Argo Navis ship family.
 - Qwen3-1.7B: 28 transformer layers, 2048 hidden dimensions, ~151K
   vocabulary; CPU and Metal.
 - zenz-v3.2-small (GPT-2): 12 layers, 768 hidden dimensions, 6000-token
-  vocabulary, 1024-position context; CPU with F32 weights. Quantized GGUF
-  tensors are dequantized to F32 when loaded; Metal requests return an explicit
-  error.
+  vocabulary, 1024-position context; CPU and Metal. Quantized GGUF tensors are
+  dequantized to F32 when loaded. Metal requantizes matrices to int8 in blocks
+  of 32, keeping matrices whose input width is not divisible by 32 as F32.
+  Token and position embeddings stay on the CPU as F32.
 
 ## Components
 
@@ -29,7 +30,7 @@ constellation), part of the ancient Argo Navis ship family.
 | Transformer block | Self-attention + FFN, repeated per layer |
 | KV cache | Cache past key/value tensors for efficient autoregressive generation |
 | Sampling | Temperature, top-p, repetition penalty |
-| Quantization | Qwen3: BF16, int8, int4 (self-quantized at load time) |
+| Quantization | Qwen3: BF16, int8, int4; GPT-2 on Metal: int8 with 32-element blocks |
 | Matmul | Rayon multi-threaded with NEON SIMD, or Metal GPU compute shader |
 
 ## Usage
@@ -53,6 +54,9 @@ pyxis /path/to/qwen3-1.7b/ "Hello" --bench
 # zenz GPT-2 GGUF on CPU (zsh or Bash 4.2+ Unicode escapes for a katakana reading)
 pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01'
 pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01' --bench
+
+# zenz on Metal (matrices are requantized automatically)
+pyxis /path/to/zenz-v3.2-small.gguf $'\uEE00\u30AD\u30E7\u30A6\uEE01' --metal
 ```
 
 zenz loads its tokenizer from GGUF metadata; no `tokenizer.json` is needed.
@@ -87,6 +91,11 @@ ASCII space and newline). Prompt and candidates are tokenized separately. Scorin
 prints nothing. Empty text, text producing no tokens, and sequences exceeding the
 model's context length return `InvalidInput`. One invalid candidate fails the whole
 call.
+
+Pass `true` as the third argument to `Model::load` to use Metal for GPT-2 or Qwen3.
+If Metal is unavailable, loading falls back to the CPU; check `Model::uses_metal`
+for the loaded backend. GPT-2 scores differ slightly between Metal and CPU because
+Metal requantizes matrices to int8.
 
 ## Benchmarks
 

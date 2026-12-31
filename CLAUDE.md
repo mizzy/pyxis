@@ -33,8 +33,10 @@ GPT-2 (`src/gpt2.rs`) adds learned position embeddings to token embeddings,
 then runs LayerNorm → biased Q/K/V attention → residual, followed by
 LayerNorm → biased up projection → tanh GELU → biased down projection → residual.
 It ends with LayerNorm and the output head. QKV weights and biases are split at
-load time. GPT-2 has no RoPE or Q/K normalization, and reuses the CPU matmul,
-KV cache, and scaled dot-product attention loop. Its output head uses `output.weight`.
+load time. GPT-2 has no RoPE or Q/K normalization. Its CPU path reuses matmul,
+KV cache, and scaled dot-product attention; `src/metal_gpt2.rs` runs the same
+pipeline with one GPU submission per prefill, decode, or batched continuation.
+Its output head uses `output.weight`.
 
 Matmul dispatch: rayon parallel → NEON SIMD dot product (CPU),
 or Metal compute shader with persistent GPU buffers.
@@ -43,9 +45,13 @@ or Metal compute shader with persistent GPU buffers.
 
 - **CPU + Metal GPU**: CPU path with rayon multi-threaded matmul
   and NEON SIMD dot product. Metal GPU compute shader for matmul
-  with persistent GPU buffers for weights. GPT-2 currently supports CPU only.
+  with persistent GPU buffers for weights. Both Qwen3 and GPT-2 support Metal.
 - **Quantization**: Qwen3 supports BF16, int8, and int4 weight
-  quantization (self-quantized at load time).
+  quantization (self-quantized at load time). GPT-2 on Metal requantizes F32
+  matrices to int8 with 32-element blocks, falling back to F32 for input widths
+  not divisible by 32. It reuses the existing Q8 mat-vec and mat-mat kernels.
+  CPU copies of uploaded weights are dropped; token and position embeddings
+  remain on the CPU as F32.
 - **Safetensors + GGUF formats**: Model weights can be loaded from
   HuggingFace safetensors files or GGUF format.
 - **Tokenizer**: Uses the `tokenizers` crate (HuggingFace) for BPE.
@@ -68,8 +74,7 @@ cargo clippy -- -D warnings
 Qwen3-1.7B (28 transformer layers, 2048 hidden dimensions, ~151K
 vocabulary), and zenz-v3.2-small (GPT-2: 12 layers, 768 hidden dimensions,
 3072 FFN dimensions, 12 attention heads, 6000-token vocabulary, 1024 positions).
-GPT-2 loads GGUF tensors into F32 CPU weights. Its generation loops stop at the
-learned position limit.
+GPT-2 generation and scoring respect the learned position limit.
 
 The Qwen3 model files are:
 
