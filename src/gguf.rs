@@ -2,7 +2,7 @@ use crate::weights::Weights;
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io;
 use std::path::Path;
 
 const DATA_ALIGNMENT: u64 = 32;
@@ -56,49 +56,45 @@ impl GgufFile {
     pub fn parse(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
-        let mut reader = BufReader::new(file);
+        let mut reader = header::Reader::new(&mmap);
 
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if magic != *b"GGUF" {
+        if reader.u32("GGUF magic")? != u32::from_le_bytes(*b"GGUF") {
             return Err(invalid_data("invalid GGUF magic"));
         }
 
-        let version = read_u32(&mut reader)?;
+        let version = reader.u32("GGUF version")?;
         if version != 3 {
             return Err(invalid_data(format!("unsupported GGUF version: {version}")));
         }
 
-        let n_tensors = read_u64(&mut reader)?;
-        let n_kv = read_u64(&mut reader)?;
+        let n_tensors = reader.count_u64("tensor count")?;
+        let n_kv = reader.count_u64("metadata count")?;
 
-        let mut metadata = HashMap::with_capacity(u64_to_usize(n_kv, "metadata count")?);
-        for _ in 0..n_kv {
-            let key = read_string(&mut reader)?;
-            let value_type = read_u32(&mut reader)?;
-            let value = read_value(&mut reader, value_type)?;
-            metadata.insert(key, value);
-        }
+        let metadata = reader
+            .list(n_kv, |reader| {
+                let key = reader.string("metadata key")?;
+                let value_type = reader.u32("metadata value type")?;
+                let value = reader.value(value_type)?;
+                Ok((key, value))
+            })?
+            .into_iter()
+            .collect();
 
-        let mut tensors = Vec::with_capacity(u64_to_usize(n_tensors, "tensor count")?);
-        for _ in 0..n_tensors {
-            let name = read_string(&mut reader)?;
-            let n_dims = read_u32(&mut reader)?;
-            let mut dims = Vec::with_capacity(n_dims as usize);
-            for _ in 0..n_dims {
-                dims.push(read_u64(&mut reader)?);
-            }
-            let tensor_type = GgmlType::from_u32(read_u32(&mut reader)?)?;
-            let offset = read_u64(&mut reader)?;
-            tensors.push(GgufTensorInfo {
+        let tensors = reader.list(n_tensors, |reader| {
+            let name = reader.string("tensor name")?;
+            let n_dims = reader.count_u32("dimension count")?;
+            let dims = reader.list(n_dims, |reader| reader.u64("tensor dimension"))?;
+            let tensor_type = GgmlType::from_u32(reader.u32("tensor type")?)?;
+            let offset = reader.u64("tensor offset")?;
+            Ok(GgufTensorInfo {
                 name,
                 dims,
                 tensor_type,
                 offset,
-            });
-        }
+            })
+        })?;
 
-        let data_offset = align_to(reader.stream_position()?, DATA_ALIGNMENT)?;
+        let data_offset = align_to(reader.position(), DATA_ALIGNMENT)?;
 
         Ok(Self {
             version,
@@ -449,96 +445,144 @@ impl GgmlType {
     }
 }
 
-fn read_value(reader: &mut impl Read, value_type: u32) -> io::Result<GgufValue> {
-    match value_type {
-        0 => Ok(GgufValue::U8(read_u8(reader)?)),
-        1 => Ok(GgufValue::I8(read_i8(reader)?)),
-        2 => Ok(GgufValue::U16(read_u16(reader)?)),
-        3 => Ok(GgufValue::I16(read_i16(reader)?)),
-        4 => Ok(GgufValue::U32(read_u32(reader)?)),
-        5 => Ok(GgufValue::I32(read_i32(reader)?)),
-        6 => Ok(GgufValue::F32(read_f32(reader)?)),
-        7 => read_bool(reader),
-        8 => Ok(GgufValue::String(read_string(reader)?)),
-        9 => read_array(reader),
-        10 => Ok(GgufValue::U64(read_u64(reader)?)),
-        11 => Ok(GgufValue::I64(read_i64(reader)?)),
-        12 => Ok(GgufValue::F64(read_f64(reader)?)),
-        _ => Err(invalid_data(format!(
-            "unsupported GGUF value type: {value_type}"
-        ))),
+mod header {
+    use super::{GgufValue, invalid_data};
+    use std::io;
+
+    pub(super) struct Reader<'a> {
+        bytes: &'a [u8],
+        position: u64,
     }
-}
 
-fn read_bool(reader: &mut impl Read) -> io::Result<GgufValue> {
-    match read_u8(reader)? {
-        0 => Ok(GgufValue::Bool(false)),
-        1 => Ok(GgufValue::Bool(true)),
-        value => Err(invalid_data(format!("invalid bool value: {value}"))),
+    pub(super) struct Count {
+        value: u64,
+        field: &'static str,
     }
-}
 
-fn read_array(reader: &mut impl Read) -> io::Result<GgufValue> {
-    let element_type = read_u32(reader)?;
-    let count = u64_to_usize(read_u64(reader)?, "array count")?;
-    let mut values = Vec::with_capacity(count);
-    for _ in 0..count {
-        values.push(read_value(reader, element_type)?);
+    impl<'a> Reader<'a> {
+        pub(super) fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, position: 0 }
+        }
+
+        fn take(&mut self, len: u64) -> io::Result<&'a [u8]> {
+            if len > self.bytes.len() as u64 {
+                return Err(invalid_data("length exceeds remaining GGUF header bytes"));
+            }
+            let (bytes, remaining) = self.bytes.split_at(len as usize);
+            self.bytes = remaining;
+            self.position += len;
+            Ok(bytes)
+        }
+
+        fn fixed<const N: usize>(&mut self, field: &str) -> io::Result<[u8; N]> {
+            let mut bytes = [0; N];
+            bytes.copy_from_slice(
+                self.take(N as u64)
+                    .map_err(|error| invalid_data(format!("{field}: {error}")))?,
+            );
+            Ok(bytes)
+        }
+
+        pub(super) fn u32(&mut self, field: &str) -> io::Result<u32> {
+            Ok(u32::from_le_bytes(self.fixed(field)?))
+        }
+
+        pub(super) fn u64(&mut self, field: &str) -> io::Result<u64> {
+            Ok(u64::from_le_bytes(self.fixed(field)?))
+        }
+
+        pub(super) fn string(&mut self, field: &str) -> io::Result<String> {
+            let len = self.u64(field)?;
+            let bytes = self
+                .take(len)
+                .map_err(|error| invalid_data(format!("{field} length: {error}")))?;
+            let value = std::str::from_utf8(bytes)
+                .map_err(|error| invalid_data(format!("{field}: {error}")))?;
+            Ok(value.to_owned())
+        }
+
+        pub(super) fn count_u64(&mut self, field: &'static str) -> io::Result<Count> {
+            Ok(Count {
+                value: self.u64(field)?,
+                field,
+            })
+        }
+
+        pub(super) fn count_u32(&mut self, field: &'static str) -> io::Result<Count> {
+            Ok(Count {
+                value: u64::from(self.u32(field)?),
+                field,
+            })
+        }
+
+        pub(super) fn list<T>(
+            &mut self,
+            count: Count,
+            mut item: impl FnMut(&mut Self) -> io::Result<T>,
+        ) -> io::Result<Vec<T>> {
+            // Every header list item consumes at least one byte.
+            if count.value > self.bytes.len() as u64 {
+                return Err(invalid_data(format!(
+                    "{} exceeds remaining GGUF header bytes",
+                    count.field
+                )));
+            }
+            let mut values = Vec::new();
+            for _ in 0..count.value {
+                values.push(
+                    item(self)
+                        .map_err(|error| invalid_data(format!("{}: {error}", count.field)))?,
+                );
+            }
+            Ok(values)
+        }
+
+        pub(super) fn position(&self) -> u64 {
+            self.position
+        }
+
+        pub(super) fn value(&mut self, value_type: u32) -> io::Result<GgufValue> {
+            if value_type != 9 {
+                return self.scalar_value(value_type);
+            }
+            let element_type = self.u32("array element type")?;
+            if !matches!(element_type, 0..=8 | 10..=12) {
+                return Err(invalid_data(format!(
+                    "unsupported GGUF array element type: {element_type}"
+                )));
+            }
+            let count = self.count_u64("array count")?;
+            Ok(GgufValue::Array(
+                self.list(count, |reader| reader.scalar_value(element_type))?,
+            ))
+        }
+
+        fn scalar_value(&mut self, value_type: u32) -> io::Result<GgufValue> {
+            Ok(match value_type {
+                0 => GgufValue::U8(u8::from_le_bytes(self.fixed("u8 value")?)),
+                1 => GgufValue::I8(i8::from_le_bytes(self.fixed("i8 value")?)),
+                2 => GgufValue::U16(u16::from_le_bytes(self.fixed("u16 value")?)),
+                3 => GgufValue::I16(i16::from_le_bytes(self.fixed("i16 value")?)),
+                4 => GgufValue::U32(self.u32("u32 value")?),
+                5 => GgufValue::I32(i32::from_le_bytes(self.fixed("i32 value")?)),
+                6 => GgufValue::F32(f32::from_le_bytes(self.fixed("f32 value")?)),
+                7 => match u8::from_le_bytes(self.fixed("bool value")?) {
+                    0 => GgufValue::Bool(false),
+                    1 => GgufValue::Bool(true),
+                    value => return Err(invalid_data(format!("invalid bool value: {value}"))),
+                },
+                8 => GgufValue::String(self.string("string value")?),
+                10 => GgufValue::U64(self.u64("u64 value")?),
+                11 => GgufValue::I64(i64::from_le_bytes(self.fixed("i64 value")?)),
+                12 => GgufValue::F64(f64::from_le_bytes(self.fixed("f64 value")?)),
+                _ => {
+                    return Err(invalid_data(format!(
+                        "unsupported GGUF value type: {value_type}"
+                    )));
+                }
+            })
+        }
     }
-    Ok(GgufValue::Array(values))
-}
-
-fn read_string(reader: &mut impl Read) -> io::Result<String> {
-    let len = u64_to_usize(read_u64(reader)?, "string length")?;
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-fn read_u8(reader: &mut impl Read) -> io::Result<u8> {
-    Ok(read_array_bytes::<1>(reader)?[0])
-}
-
-fn read_i8(reader: &mut impl Read) -> io::Result<i8> {
-    Ok(read_u8(reader)? as i8)
-}
-
-fn read_u16(reader: &mut impl Read) -> io::Result<u16> {
-    Ok(u16::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_i16(reader: &mut impl Read) -> io::Result<i16> {
-    Ok(i16::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
-    Ok(i32::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_f32(reader: &mut impl Read) -> io::Result<f32> {
-    Ok(f32::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_i64(reader: &mut impl Read) -> io::Result<i64> {
-    Ok(i64::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_f64(reader: &mut impl Read) -> io::Result<f64> {
-    Ok(f64::from_le_bytes(read_array_bytes(reader)?))
-}
-
-fn read_array_bytes<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut bytes = [0u8; N];
-    reader.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 fn align_to(value: u64, alignment: u64) -> io::Result<u64> {
