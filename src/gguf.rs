@@ -446,7 +446,7 @@ impl GgmlType {
 }
 
 mod header {
-    use super::{GgufValue, invalid_data};
+    use super::invalid_data;
     use std::io;
 
     pub(super) struct Reader<'a> {
@@ -454,6 +454,7 @@ mod header {
         position: u64,
     }
 
+    // Only list consumes Count, so callers cannot use an unchecked value.
     pub(super) struct Count {
         value: u64,
         field: &'static str,
@@ -464,9 +465,11 @@ mod header {
             Self { bytes, position: 0 }
         }
 
-        fn take(&mut self, len: u64) -> io::Result<&'a [u8]> {
+        fn take(&mut self, len: u64, field: &str) -> io::Result<&'a [u8]> {
             if len > self.bytes.len() as u64 {
-                return Err(invalid_data("length exceeds remaining GGUF header bytes"));
+                return Err(invalid_data(format!(
+                    "{field} exceeds remaining GGUF header bytes"
+                )));
             }
             let (bytes, remaining) = self.bytes.split_at(len as usize);
             self.bytes = remaining;
@@ -474,12 +477,9 @@ mod header {
             Ok(bytes)
         }
 
-        fn fixed<const N: usize>(&mut self, field: &str) -> io::Result<[u8; N]> {
+        pub(super) fn fixed<const N: usize>(&mut self, field: &str) -> io::Result<[u8; N]> {
             let mut bytes = [0; N];
-            bytes.copy_from_slice(
-                self.take(N as u64)
-                    .map_err(|error| invalid_data(format!("{field}: {error}")))?,
-            );
+            bytes.copy_from_slice(self.take(N as u64, field)?);
             Ok(bytes)
         }
 
@@ -493,9 +493,7 @@ mod header {
 
         pub(super) fn string(&mut self, field: &str) -> io::Result<String> {
             let len = self.u64(field)?;
-            let bytes = self
-                .take(len)
-                .map_err(|error| invalid_data(format!("{field} length: {error}")))?;
+            let bytes = self.take(len, &format!("{field} length"))?;
             let value = std::str::from_utf8(bytes)
                 .map_err(|error| invalid_data(format!("{field}: {error}")))?;
             Ok(value.to_owned())
@@ -527,12 +525,13 @@ mod header {
                     count.field
                 )));
             }
+            // Items can be much larger in memory than in the file, so grow incrementally.
             let mut values = Vec::new();
             for _ in 0..count.value {
-                values.push(
-                    item(self)
-                        .map_err(|error| invalid_data(format!("{}: {error}", count.field)))?,
-                );
+                values.try_reserve(1).map_err(|error| {
+                    invalid_data(format!("{} allocation failed: {error}", count.field))
+                })?;
+                values.push(item(self)?);
             }
             Ok(values)
         }
@@ -540,48 +539,48 @@ mod header {
         pub(super) fn position(&self) -> u64 {
             self.position
         }
+    }
+}
 
-        pub(super) fn value(&mut self, value_type: u32) -> io::Result<GgufValue> {
-            if value_type != 9 {
-                return self.scalar_value(value_type);
-            }
-            let element_type = self.u32("array element type")?;
-            if !matches!(element_type, 0..=8 | 10..=12) {
+impl header::Reader<'_> {
+    fn value(&mut self, value_type: u32) -> io::Result<GgufValue> {
+        if value_type != 9 {
+            return self.scalar_value(value_type);
+        }
+        let element_type = self.u32("array element type")?;
+        if element_type == 9 {
+            return Err(invalid_data("nested GGUF arrays are not supported"));
+        }
+        let count = self.count_u64("array count")?;
+        Ok(GgufValue::Array(
+            self.list(count, |reader| reader.scalar_value(element_type))?,
+        ))
+    }
+
+    fn scalar_value(&mut self, value_type: u32) -> io::Result<GgufValue> {
+        Ok(match value_type {
+            0 => GgufValue::U8(u8::from_le_bytes(self.fixed("u8 value")?)),
+            1 => GgufValue::I8(i8::from_le_bytes(self.fixed("i8 value")?)),
+            2 => GgufValue::U16(u16::from_le_bytes(self.fixed("u16 value")?)),
+            3 => GgufValue::I16(i16::from_le_bytes(self.fixed("i16 value")?)),
+            4 => GgufValue::U32(self.u32("u32 value")?),
+            5 => GgufValue::I32(i32::from_le_bytes(self.fixed("i32 value")?)),
+            6 => GgufValue::F32(f32::from_le_bytes(self.fixed("f32 value")?)),
+            7 => match u8::from_le_bytes(self.fixed("bool value")?) {
+                0 => GgufValue::Bool(false),
+                1 => GgufValue::Bool(true),
+                value => return Err(invalid_data(format!("invalid bool value: {value}"))),
+            },
+            8 => GgufValue::String(self.string("string value")?),
+            10 => GgufValue::U64(self.u64("u64 value")?),
+            11 => GgufValue::I64(i64::from_le_bytes(self.fixed("i64 value")?)),
+            12 => GgufValue::F64(f64::from_le_bytes(self.fixed("f64 value")?)),
+            _ => {
                 return Err(invalid_data(format!(
-                    "unsupported GGUF array element type: {element_type}"
+                    "unsupported GGUF value type: {value_type}"
                 )));
             }
-            let count = self.count_u64("array count")?;
-            Ok(GgufValue::Array(
-                self.list(count, |reader| reader.scalar_value(element_type))?,
-            ))
-        }
-
-        fn scalar_value(&mut self, value_type: u32) -> io::Result<GgufValue> {
-            Ok(match value_type {
-                0 => GgufValue::U8(u8::from_le_bytes(self.fixed("u8 value")?)),
-                1 => GgufValue::I8(i8::from_le_bytes(self.fixed("i8 value")?)),
-                2 => GgufValue::U16(u16::from_le_bytes(self.fixed("u16 value")?)),
-                3 => GgufValue::I16(i16::from_le_bytes(self.fixed("i16 value")?)),
-                4 => GgufValue::U32(self.u32("u32 value")?),
-                5 => GgufValue::I32(i32::from_le_bytes(self.fixed("i32 value")?)),
-                6 => GgufValue::F32(f32::from_le_bytes(self.fixed("f32 value")?)),
-                7 => match u8::from_le_bytes(self.fixed("bool value")?) {
-                    0 => GgufValue::Bool(false),
-                    1 => GgufValue::Bool(true),
-                    value => return Err(invalid_data(format!("invalid bool value: {value}"))),
-                },
-                8 => GgufValue::String(self.string("string value")?),
-                10 => GgufValue::U64(self.u64("u64 value")?),
-                11 => GgufValue::I64(i64::from_le_bytes(self.fixed("i64 value")?)),
-                12 => GgufValue::F64(f64::from_le_bytes(self.fixed("f64 value")?)),
-                _ => {
-                    return Err(invalid_data(format!(
-                        "unsupported GGUF value type: {value_type}"
-                    )));
-                }
-            })
-        }
+        })
     }
 }
 

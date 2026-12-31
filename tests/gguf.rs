@@ -63,7 +63,7 @@ fn header(tensors: u64, metadata: u64) -> Vec<u8> {
     .concat()
 }
 
-fn assert_invalid_header(bytes: &[u8], field: &str) {
+fn assert_invalid_header(bytes: &[u8], field: &str) -> std::io::Error {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(bytes).unwrap();
     let error = GgufFile::parse(file.path()).expect_err("reject corrupt header");
@@ -73,20 +73,23 @@ fn assert_invalid_header(bytes: &[u8], field: &str) {
         "{field}, {} bytes: {error}",
         bytes.len()
     );
+    error
 }
 
 fn assert_invalid_counts(count: u64) {
     let key = [1u64.to_le_bytes().as_slice(), b"k"].concat();
     let dimensions = count.min(u64::from(u32::MAX)) as u32;
-    for (field, tensors, metadata, payload) in [
+    for (field, item, tensors, metadata, payload) in [
         (
             "metadata count",
+            "metadata key",
             0,
             count,
             [key.as_slice(), &10u32.to_le_bytes(), &7u64.to_le_bytes()].concat(),
         ),
         (
             "tensor count",
+            "tensor name",
             count,
             0,
             [
@@ -100,6 +103,7 @@ fn assert_invalid_counts(count: u64) {
         ),
         (
             "array count",
+            "u64 value",
             0,
             1,
             [
@@ -112,13 +116,15 @@ fn assert_invalid_counts(count: u64) {
             .concat(),
         ),
         (
-            "metadata key",
+            "metadata key length",
+            "metadata key length",
             0,
             1,
             [count.to_le_bytes().as_slice(), b"k"].concat(),
         ),
         (
-            "string value",
+            "string value length",
+            "string value length",
             0,
             1,
             [
@@ -130,44 +136,42 @@ fn assert_invalid_counts(count: u64) {
             .concat(),
         ),
         (
-            "tensor name",
+            "tensor name length",
+            "tensor name length",
             1,
             0,
             [count.to_le_bytes().as_slice(), b"t"].concat(),
         ),
         (
             "dimension count",
+            "tensor dimension",
             1,
             0,
             [
                 key.as_slice(),
                 &dimensions.to_le_bytes(),
                 &1u64.to_le_bytes(),
-                &0u32.to_le_bytes(),
-                &0u64.to_le_bytes(),
             ]
             .concat(),
         ),
     ] {
         let mut bytes = header(tensors, metadata);
         bytes.extend_from_slice(&payload);
-        assert_invalid_header(&bytes, field);
+        let error = assert_invalid_header(&bytes, field);
+        let expected_field = if count == 2 { item } else { field };
+        assert_eq!(
+            error.to_string(),
+            format!("{expected_field} exceeds remaining GGUF header bytes"),
+            "{field}: {count}"
+        );
     }
 }
 
 #[test]
-fn parse_rejects_huge_header_counts() {
-    assert_invalid_counts(1 << 44);
-}
-
-#[test]
-fn parse_rejects_max_header_counts() {
-    assert_invalid_counts(u64::MAX);
-}
-
-#[test]
-fn parse_rejects_header_counts_when_items_run_out() {
-    assert_invalid_counts(2);
+fn parse_rejects_invalid_header_counts() {
+    for count in [2, 1 << 44, u64::MAX] {
+        assert_invalid_counts(count);
+    }
 }
 
 fn assert_invalid_nested_array(depth: usize) {
@@ -180,7 +184,8 @@ fn assert_invalid_nested_array(depth: usize) {
     }
     bytes.extend_from_slice(&9u32.to_le_bytes());
     bytes.extend_from_slice(&0u64.to_le_bytes());
-    assert_invalid_header(&bytes, "array element type");
+    let error = assert_invalid_header(&bytes, "array element type");
+    assert_eq!(error.to_string(), "nested GGUF arrays are not supported");
 }
 
 #[test]
@@ -191,6 +196,26 @@ fn parse_rejects_deeply_nested_arrays() {
 #[test]
 fn parse_rejects_empty_nested_array() {
     assert_invalid_nested_array(0);
+}
+
+#[test]
+fn parse_rejects_invalid_metadata_values() {
+    for (value_type, payload, message) in [
+        (
+            8u32,
+            [1u64.to_le_bytes().as_slice(), &[0xff]].concat(),
+            "string value: invalid utf-8",
+        ),
+        (7, vec![2], "invalid bool value: 2"),
+        (13, vec![], "unsupported GGUF value type: 13"),
+    ] {
+        let mut bytes = header(0, 1);
+        write_string(&mut bytes, "key");
+        bytes.extend_from_slice(&value_type.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        let error = assert_invalid_header(&bytes, message);
+        assert!(error.to_string().starts_with(message), "{error}");
+    }
 }
 
 fn all_value_types_header() -> Vec<u8> {
