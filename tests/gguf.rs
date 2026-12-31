@@ -1,7 +1,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use pyxis::gguf::{GgmlType, GgufFile};
+use pyxis::gguf::{GgmlType, GgufFile, GgufValue};
 use pyxis::safetensors::TensorStore;
 use pyxis::weights::Weights;
 
@@ -51,6 +51,257 @@ fn write_minimal_gguf(
     file.write_all(&vec![0; data_offset - header_len])
         .expect("write padding");
     file.write_all(data).expect("write tensor data");
+}
+
+fn header(tensors: u64, metadata: u64) -> Vec<u8> {
+    [
+        b"GGUF".as_slice(),
+        &3u32.to_le_bytes(),
+        &tensors.to_le_bytes(),
+        &metadata.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn assert_invalid_header(bytes: &[u8], field: &str) -> std::io::Error {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(bytes).unwrap();
+    let error = GgufFile::parse(file.path()).expect_err("reject corrupt header");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::InvalidData,
+        "{field}, {} bytes: {error}",
+        bytes.len()
+    );
+    error
+}
+
+fn assert_invalid_counts(count: u64) {
+    let key = [1u64.to_le_bytes().as_slice(), b"k"].concat();
+    let dimensions = count.min(u64::from(u32::MAX)) as u32;
+    for (field, item, tensors, metadata, payload) in [
+        (
+            "metadata count",
+            "metadata key",
+            0,
+            count,
+            [key.as_slice(), &10u32.to_le_bytes(), &7u64.to_le_bytes()].concat(),
+        ),
+        (
+            "tensor count",
+            "tensor name",
+            count,
+            0,
+            [
+                key.as_slice(),
+                &1u32.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "array count",
+            "u64 value",
+            0,
+            1,
+            [
+                key.as_slice(),
+                &9u32.to_le_bytes(),
+                &10u32.to_le_bytes(),
+                &count.to_le_bytes(),
+                &7u64.to_le_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "metadata key length",
+            "metadata key length",
+            0,
+            1,
+            [count.to_le_bytes().as_slice(), b"k"].concat(),
+        ),
+        (
+            "string value length",
+            "string value length",
+            0,
+            1,
+            [
+                key.as_slice(),
+                &8u32.to_le_bytes(),
+                &count.to_le_bytes(),
+                b"v",
+            ]
+            .concat(),
+        ),
+        (
+            "tensor name length",
+            "tensor name length",
+            1,
+            0,
+            [count.to_le_bytes().as_slice(), b"t"].concat(),
+        ),
+        (
+            "dimension count",
+            "tensor dimension",
+            1,
+            0,
+            [
+                key.as_slice(),
+                &dimensions.to_le_bytes(),
+                &1u64.to_le_bytes(),
+            ]
+            .concat(),
+        ),
+    ] {
+        let mut bytes = header(tensors, metadata);
+        bytes.extend_from_slice(&payload);
+        let error = assert_invalid_header(&bytes, field);
+        let expected_field = if count == 2 { item } else { field };
+        assert_eq!(
+            error.to_string(),
+            format!("{expected_field} exceeds remaining GGUF header bytes"),
+            "{field}: {count}"
+        );
+    }
+}
+
+#[test]
+fn parse_rejects_invalid_header_counts() {
+    for count in [2, 1 << 44, u64::MAX] {
+        assert_invalid_counts(count);
+    }
+}
+
+fn assert_invalid_nested_array(depth: usize) {
+    let mut bytes = header(0, 1);
+    write_string(&mut bytes, "nested");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    for _ in 0..depth {
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+    }
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let error = assert_invalid_header(&bytes, "array element type");
+    assert_eq!(error.to_string(), "nested GGUF arrays are not supported");
+}
+
+#[test]
+fn parse_rejects_deeply_nested_arrays() {
+    assert_invalid_nested_array(16_384);
+}
+
+#[test]
+fn parse_rejects_empty_nested_array() {
+    assert_invalid_nested_array(0);
+}
+
+#[test]
+fn parse_rejects_invalid_metadata_values() {
+    for (value_type, payload, message) in [
+        (
+            8u32,
+            [1u64.to_le_bytes().as_slice(), &[0xff]].concat(),
+            "string value: invalid utf-8",
+        ),
+        (7, vec![2], "invalid bool value: 2"),
+        (13, vec![], "unsupported GGUF value type: 13"),
+    ] {
+        let mut bytes = header(0, 1);
+        write_string(&mut bytes, "key");
+        bytes.extend_from_slice(&value_type.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        let error = assert_invalid_header(&bytes, message);
+        assert!(error.to_string().starts_with(message), "{error}");
+    }
+}
+
+fn all_value_types_header() -> Vec<u8> {
+    let mut string = Vec::new();
+    write_string(&mut string, "héllo");
+    let mut strings = [8u32.to_le_bytes().as_slice(), &3u64.to_le_bytes()].concat();
+    for value in ["", "text", "世界"] {
+        write_string(&mut strings, value);
+    }
+    let values = [
+        vec![255],
+        (-7i8).to_le_bytes().to_vec(),
+        1234u16.to_le_bytes().to_vec(),
+        (-1234i16).to_le_bytes().to_vec(),
+        123_456u32.to_le_bytes().to_vec(),
+        (-123_456i32).to_le_bytes().to_vec(),
+        1.25f32.to_le_bytes().to_vec(),
+        vec![1],
+        string,
+        strings,
+        u64::MAX.to_le_bytes().to_vec(),
+        i64::MIN.to_le_bytes().to_vec(),
+        (-3.5f64).to_le_bytes().to_vec(),
+    ];
+    let mut bytes = header(1, values.len() as u64);
+    for (kind, value) in values.iter().enumerate() {
+        write_string(&mut bytes, &kind.to_string());
+        bytes.extend_from_slice(&(kind as u32).to_le_bytes());
+        bytes.extend_from_slice(value);
+    }
+    write_string(&mut bytes, "tensor");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn parse_rejects_every_truncated_header() {
+    let bytes = all_value_types_header();
+    for len in 0..bytes.len() {
+        assert_invalid_header(&bytes[..len], "");
+    }
+}
+
+#[test]
+fn parse_reads_all_value_types() {
+    let mut bytes = all_value_types_header();
+    let data_offset = bytes.len().next_multiple_of(32);
+    bytes.resize(data_offset, 0);
+    for value in [1.0f32, -2.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    let gguf = GgufFile::parse(file.path()).expect("parse every value type");
+    assert_eq!(gguf.version, 3);
+    assert_eq!(gguf.metadata.len(), 13);
+    assert!(matches!(gguf.metadata["0"], GgufValue::U8(255)));
+    assert!(matches!(gguf.metadata["1"], GgufValue::I8(-7)));
+    assert!(matches!(gguf.metadata["2"], GgufValue::U16(1234)));
+    assert!(matches!(gguf.metadata["3"], GgufValue::I16(-1234)));
+    assert_eq!(gguf.get_u32("4"), Some(123_456));
+    assert!(matches!(gguf.metadata["5"], GgufValue::I32(-123_456)));
+    assert_eq!(gguf.get_f32("6"), Some(1.25));
+    assert!(matches!(gguf.metadata["7"], GgufValue::Bool(true)));
+    assert_eq!(gguf.get_str("8"), Some("héllo"));
+    let GgufValue::Array(strings) = &gguf.metadata["9"] else {
+        panic!("expected an array of strings");
+    };
+    assert_eq!(strings.len(), 3);
+    for (actual, expected) in strings.iter().zip(["", "text", "世界"]) {
+        assert!(matches!(actual, GgufValue::String(value) if value == expected));
+    }
+    assert!(matches!(gguf.metadata["10"], GgufValue::U64(u64::MAX)));
+    assert!(matches!(gguf.metadata["11"], GgufValue::I64(i64::MIN)));
+    assert!(matches!(gguf.metadata["12"], GgufValue::F64(value) if value == -3.5));
+    assert_eq!(gguf.tensors.len(), 1);
+    assert_eq!(gguf.tensors[0].name, "tensor");
+    assert_eq!(gguf.tensors[0].dims, [1, 2]);
+    assert_eq!(gguf.tensors[0].tensor_type, GgmlType::F32);
+    assert_eq!(gguf.tensors[0].offset, 0);
+    assert_eq!(gguf.data_offset, data_offset as u64);
+    assert_eq!(gguf.tensor_f32("tensor").unwrap(), [1.0, -2.0]);
 }
 
 fn pack_q5_k_block(
